@@ -456,3 +456,201 @@ mod arm {
         }
     }
 }
+
+#[test]
+fn final_views_agree() {
+    for base in [0_u64, 4096] {
+        for padded in [false, true] {
+            let target = base + if padded { 4 } else { 1 };
+            let mut reference = None;
+            for listing in [false, true] {
+                let mut asm = Assembler::new(Arch::X86_64);
+                asm.base_address(base);
+                if listing {
+                    asm.enable_listing();
+                }
+                asm.db(&[7]).unwrap();
+                if padded {
+                    asm.align_with_fill(4, 0);
+                }
+                asm.emit("item:\nalias:\n.quad item").unwrap();
+                let result = asm.finish().unwrap();
+                let offset = (target - base) as usize;
+                assert_eq!(result.bytes().len(), offset + 8);
+                assert_eq!(result.label_address("item"), Some(target));
+                assert_eq!(result.label_address("alias"), Some(target));
+                assert_eq!(&result.bytes()[offset..], &target.to_le_bytes());
+                assert_eq!(
+                    result.relocations(),
+                    &[asm_kit::AppliedRelocation {
+                        label: "item".into(),
+                        kind: asm_kit::RelocKind::Absolute,
+                        offset,
+                        size: 8,
+                        addend: 0
+                    }]
+                );
+                let views = (
+                    result.bytes().to_vec(),
+                    result.labels().to_vec(),
+                    result.relocations().to_vec(),
+                );
+                if listing {
+                    assert_eq!(reference.as_ref(), Some(&views));
+                    let text = result.listing();
+                    for name in ["item", "alias"] {
+                        assert!(
+                            text.lines()
+                                .any(|line| line.starts_with(&format!("{target:08X} "))
+                                    && line.ends_with(&format!("{name}:"))),
+                            "{text}"
+                        );
+                    }
+                    assert!(
+                        text.contains(&format!("{target:08X}  {:016X}", target.swap_bytes())),
+                        "{text}"
+                    );
+                } else {
+                    reference = Some(views);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "arm")]
+fn arm_adr_preserves_pc_and_immediate_mode() {
+    // At 32 the architectural PC is 40. Check SUB and rotated ADD.
+    for (target, word) in [(16, 0xe24f_3018u32), (296, 0xe28f_3c01)] {
+        assert_eq!(
+            assemble_branch(Arch::Arm, "adr r3, target", 32, target),
+            word.to_le_bytes()
+        );
+    }
+    let mut asm = Assembler::new(Arch::Arm);
+    asm.define_external("target", (1_u64 << 32) + 32);
+    asm.emit("adr r3, target").unwrap();
+    assert!(asm.finish().is_err());
+}
+
+#[cfg(any(feature = "arm", feature = "aarch64"))]
+fn literal_error(arch: Arch, source: &str, base: u64, target: u64) -> asm_kit::AsmError {
+    let mut asm = Assembler::new(arch);
+    asm.base_address(base);
+    asm.define_external("target", target);
+    asm.emit(source).unwrap();
+    asm.finish().unwrap_err()
+}
+
+#[test]
+#[cfg(all(feature = "arm", feature = "aarch64"))]
+fn signed_literal_limits() {
+    use asm_kit::AsmError;
+    let base = 0x200000;
+    for (arch, source, bias, limit, step, words) in [
+        (
+            Arch::Arm,
+            "ldr r0, target",
+            8,
+            4095,
+            1,
+            [0xe51f0fffu32, 0xe59f0000, 0xe59f0fff],
+        ),
+        (
+            Arch::Aarch64,
+            "ldr x0, target",
+            0,
+            1048576,
+            4,
+            [0x58800000, 0x58000000, 0x587fffe0],
+        ),
+    ] {
+        let pc = base + bias;
+        let high = if arch == Arch::Arm {
+            limit
+        } else {
+            limit - step
+        };
+        for (target, word) in [pc - limit, pc, pc + high].into_iter().zip(words) {
+            assert_eq!(
+                assemble_branch(arch, source, base, target),
+                word.to_le_bytes()
+            );
+        }
+        for target in [pc - limit - step, pc + high + step] {
+            assert!(matches!(
+                literal_error(arch, source, base, target),
+                AsmError::BranchOutOfRange { .. }
+            ));
+        }
+    }
+    assert!(matches!(
+        literal_error(Arch::Aarch64, "ldr x0, target", base, base + 2),
+        AsmError::MisalignedBranchTarget { alignment: 4, .. }
+    ));
+}
+
+#[test]
+#[cfg(feature = "arm")]
+fn thumb_literal_limits() {
+    use asm_kit::AsmError;
+    let source = "ldr r0, target";
+    // A halfword origin rounds down after the four-byte PC bias.
+    for (target, expected) in [(4, [0, 0x48]), (1024, [255, 0x48])] {
+        assert_eq!(assemble_branch(Arch::Thumb, source, 2, target), expected);
+    }
+    for target in [0, 1028] {
+        assert!(matches!(
+            literal_error(Arch::Thumb, source, 2, target),
+            AsmError::BranchOutOfRange { .. }
+        ));
+    }
+    assert!(matches!(
+        literal_error(Arch::Thumb, source, 2, 6),
+        AsmError::MisalignedBranchTarget { alignment: 4, .. }
+    ));
+}
+
+#[test]
+#[cfg(feature = "arm")]
+fn literal_pc_wrap() {
+    assert_eq!(
+        assemble_branch(Arch::Arm, "ldr r0, target", u64::MAX - 7, 0),
+        [0, 0, 0x9f, 0xe5]
+    );
+    assert_eq!(
+        assemble_branch(Arch::Thumb, "ldr r0, target", u64::MAX - 3, 0),
+        [0, 0x48]
+    );
+}
+
+#[test]
+#[cfg(feature = "arm")]
+fn thumb_range_uses_biased_pc() {
+    let base = 4096;
+    let pc = base + 4;
+    for (source, reach) in [("beq target", 256), ("b target", 2048)] {
+        for (target, size) in [
+            (pc - reach - 2, 4),
+            (pc - reach, 2),
+            (pc + reach - 2, 2),
+            (pc + reach, 4),
+        ] {
+            assert_eq!(
+                assemble_branch(Arch::Thumb, source, base, target).len(),
+                size,
+                "{source} {target}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "arm")]
+fn image_end_must_fit() {
+    for source in [".byte 1", ".align 8", "b target"] {
+        let err = literal_error(Arch::Thumb, source, u64::MAX, 0);
+        assert!(matches!(err, asm_kit::AsmError::Syntax { .. }), "{err}");
+    }
+}

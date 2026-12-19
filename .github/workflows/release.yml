@@ -10,7 +10,7 @@ env:
   RUSTFLAGS: -Dwarnings
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ── Pre-flight checks ────────────────────────────────────
@@ -28,70 +28,48 @@ jobs:
       contents: read
       id-token: write # required for crates.io trusted publishing (OIDC)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # Verify the tag version matches Cargo.toml
-      - name: Verify version
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          CARGO_VERSION=$(cargo metadata --format-version=1 --no-deps | jq -r '.packages[] | select(.name == "asm-kit") | .version')
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "::error::Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
-            exit 1
-          fi
-          echo "Publishing version $TAG_VERSION"
+      - name: Check both package versions before authentication
+        run: python3 scripts/check-release.py --version-only --tag "$GITHUB_REF_NAME"
 
-      # Exchange the GitHub OIDC token for a short-lived crates.io token
       - name: Authenticate with crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
-      # Publish asm-kit first (asm-kit-macros depends on it)
-      - name: Publish asm-kit
-        run: cargo publish -p asm-kit
+      - name: Publish the verified pair in dependency order
+        run: cargo publish --locked -p asm-kit -p asm-kit-macros
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
-      # Wait for crates.io index to update
-      - name: Wait for index propagation
-        run: sleep 30
-
-      # Publish asm-kit-macros
-      - name: Publish asm-kit-macros
-        run: cargo publish -p asm-kit-macros
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-
-  # ── Create GitHub release ────────────────────────────────
   github-release:
     name: GitHub release
     needs: publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-
-      - name: Extract changelog
-        id: changelog
+          persist-credentials: false
+      - name: Create the release from the tagged changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          # Extract the section for this version from CHANGELOG.md
-          CHANGELOG=$(awk "/^## \\[?${VERSION}\\]?/{found=1; next} /^## /{if(found) exit} found{print}" CHANGELOG.md 2>/dev/null || echo "Release ${TAG}")
-          if [ -z "$CHANGELOG" ]; then
-            CHANGELOG="Release ${TAG}"
+          notes="$RUNNER_TEMP/release.md"
+          awk -v version="[${GITHUB_REF_NAME#v}]" '
+            /^## / { if (found) exit; found = ($2 == version); next }
+            /^\[.*\]: / { if (found) exit }
+            found { print }
+          ' CHANGELOG.md > "$notes"
+          flags=()
+          if grep -q '[^[:space:]]' "$notes"; then
+            flags+=(--notes-file "$notes")
+          else
+            flags+=(--generate-notes)
           fi
-          {
-            echo "body<<EOF"
-            echo "$CHANGELOG"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Create release
-        uses: softprops/action-gh-release@v2
-        with:
-          body: ${{ steps.changelog.outputs.body }}
-          generate_release_notes: true
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag "${flags[@]}"

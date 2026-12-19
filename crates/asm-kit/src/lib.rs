@@ -1,7 +1,4 @@
-//! # asm-kit — Pure Rust Multi-Architecture Assembly Engine
-//!
-//! `asm-kit` is a pure Rust, zero-C-dependency, multi-architecture runtime assembler
-//! that turns human-readable assembly text into machine-code bytes.
+//! A pure Rust runtime assembler for x86, x86-64, ARM, Thumb, AArch64 and RISC-V.
 //!
 //! ## Quick Start
 //!
@@ -12,29 +9,13 @@
 //! assert_eq!(code, vec![0x90]);
 //! ```
 //!
-//! ## Features
-//!
-//! - **Pure Rust** — no C/C++ FFI, no LLVM, no system assembler at runtime.
-//! - **Multi-arch** — x86, x86-64, ARM, AArch64, RISC-V (feature-gated).
-//! - **Runtime text parsing** — assemble from strings at runtime.
-//! - **`no_std` + `alloc`** — embeddable in firmware, kernels, WASM.
-//! - **Labels & branch relaxation** — automatic forward/backward label resolution.
-//!
-//! ## Where to look next
-//!
-//! - The [guide and ISA reference](https://hupe1980.github.io/asm-kit/) cover
-//!   syntax dialects, directives, resource limits and per-architecture
-//!   instruction tables.
-//! - [`Assembler`] is the builder API for labels, base addresses, listings and
-//!   resource limits; [`assemble`] is the one-shot shortcut.
+//! Use [`Assembler`] for labels, base addresses, listings and resource limits.
+//! Use [`DiagnosticSession`] to trace errors back to the original input.
+//! See the [guide](https://hupe1980.github.io/asm-kit/) for syntax and target features.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
-// ── Pedantic lint policy ─────────────────────────────────────────────────
-// An assembler intentionally performs many narrowing / sign-changing casts
-// between integer widths (i128→u8, u8→u32, etc.) and uses dense hex literals
-// without separators (0xFFD0, 0x0F38F6).  The lints below are expected and
-// acceptable in this context.
+// Encoding uses field-width casts and dense instruction masks.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -76,6 +57,7 @@ pub(crate) mod aarch64;
 pub(crate) mod arm;
 /// Public assembler API — builder pattern, one-shot assembly, and `AssemblyResult`.
 pub mod assembler;
+pub mod diagnostics;
 /// x86-64 instruction encoder (REX, ModR/M, SIB, immediate, relocation).
 pub mod encoder;
 /// Error types and source-span diagnostics.
@@ -99,6 +81,7 @@ pub(crate) mod x86;
 
 // Re-exports
 pub use assembler::{Assembler, AssemblyResult, ResourceLimits};
+pub use diagnostics::{Diagnostic, DiagnosticSession, LineContext, Location};
 pub use encoder::RelocKind;
 pub use error::{ArchName, AsmError, Span};
 pub use ir::{

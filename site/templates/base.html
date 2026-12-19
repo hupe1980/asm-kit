@@ -4,16 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-{#- Title and description drive both the tab and every social card, so they are
-    resolved once here and reused rather than repeated per tag. -#}
-{%- set page_title = title | default(value="") -%}
-{%- if page_title -%}
-  {%- set_global full_title = page_title ~ " · " ~ config.title -%}
-{%- else -%}
-  {%- set_global full_title = config.title ~ " — pure Rust multi-architecture assembler" -%}
+{%- set full_title = config.title ~ " — pure Rust multi-architecture assembler" -%}
+{%- set desc = config.description -%}
+{%- set canonical = config.base_url ~ "/" -%}
+{%- set og_type = "website" -%}
+{%- if page is defined -%}
+  {%- set_global full_title = page.title ~ " · " ~ config.title -%}
+  {%- set_global canonical = page.permalink -%}
+  {%- set_global og_type = "article" -%}
+  {%- if page.description %}{% set_global desc = page.description %}{% endif -%}
+{%- elif section is defined and section.path != "/" -%}
+  {%- set_global full_title = section.title ~ " · " ~ config.title -%}
+  {%- set_global canonical = section.permalink -%}
+  {%- if section.description %}{% set_global desc = section.description %}{% endif -%}
 {%- endif -%}
-{%- set desc = description | default(value=config.description) -%}
-{%- set canonical = permalink | default(value=config.base_url ~ "/") -%}
 {%- set social_image = config.base_url ~ "/" ~ config.extra.social_image -%}
 
 <title>{{ full_title }}</title>
@@ -35,19 +39,25 @@
 <link rel="alternate" type="application/atom+xml" title="{{ config.title }}" href="{{ get_url(path='atom.xml') | safe }}">
 <link rel="stylesheet" href="{{ get_url(path='main.css') | safe }}">
 
-{#- Structured data: SoftwareSourceCode is the schema.org type search engines
-    map to a code library, and it is what earns the richer result. -#}
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
+  "url": {{ canonical | json_encode | safe }},
+  "description": {{ desc | json_encode | safe }},
+  {% if page is defined %}
+  "@type": "TechArticle",
+  "headline": {{ page.title | json_encode | safe }},
+  "isPartOf": {{ config.base_url | json_encode | safe }}
+  {% elif section is defined and section.path != "/" %}
+  "@type": "CollectionPage",
+  "name": {{ section.title | json_encode | safe }}
+  {% else %}
   "@type": "SoftwareSourceCode",
   "name": "asm-kit",
-  "description": {{ config.description | json_encode | safe }},
-  "url": {{ config.base_url | json_encode | safe }},
   "codeRepository": {{ config.extra.repo | json_encode | safe }},
   "programmingLanguage": "Rust",
-  "license": "https://spdx.org/licenses/MIT.html",
-  "author": { "@type": "Person", "name": {{ config.extra.author | json_encode | safe }} }
+  "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"]
+  {% endif %}
 }
 </script>
 {%- block head %}{% endblock head %}

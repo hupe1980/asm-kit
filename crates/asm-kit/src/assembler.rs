@@ -34,6 +34,9 @@ pub struct AssemblyResult {
     base_address: u64,
     /// Source text annotations: `(output_offset, source_text)` for listing.
     source_annotations: Vec<(u64, String)>,
+    // Indices whose low bit was added for Thumb interworking.
+    #[cfg_attr(feature = "serde", serde(default))]
+    tagged_labels: Vec<usize>,
 }
 
 impl AssemblyResult {
@@ -210,95 +213,84 @@ impl AssemblyResult {
     /// ```
     #[must_use]
     pub fn listing(&self) -> String {
-        use core::fmt::Write;
-
         let mut out = String::new();
-        let base = self.base_address;
-
-        // First, collect labels sorted by address
-        let mut sorted_labels = self.labels.clone();
-        sorted_labels.sort_by_key(|(_, addr)| *addr);
-
-        // Build a map: offset → list of label names
-        let mut label_at: alloc::collections::BTreeMap<u64, Vec<&str>> =
-            alloc::collections::BTreeMap::new();
-        for (name, addr) in &sorted_labels {
-            label_at.entry(*addr).or_default().push(name);
+        if self.write_listing(&mut out).is_err() {
+            // A String accepts all writes. Only malformed deserialized data
+            // can exceed the address range checked during finalization.
+            return String::from("<invalid listing>");
         }
-
-        // Build a map: offset → source text annotation
-        let mut source_at: alloc::collections::BTreeMap<u64, &str> =
-            alloc::collections::BTreeMap::new();
-        for (offset, text) in &self.source_annotations {
-            if !text.is_empty() {
-                source_at.insert(*offset, text);
-            }
-        }
-
-        // Collect all label offsets as split points (where we must break a chunk)
-        let mut split_offsets: alloc::collections::BTreeSet<u64> =
-            label_at.keys().copied().collect();
-
-        // Also split at source annotation offsets so each instruction gets its own line
-        for &ann_off in source_at.keys() {
-            split_offsets.insert(ann_off);
-        }
-
-        // Walk through bytes, breaking at label and annotation boundaries
-        let bytes = &self.bytes;
-        let mut offset: u64 = base;
-        let mut i = 0;
-
-        while i < bytes.len() {
-            // Print any labels at this offset
-            if let Some(names) = label_at.get(&offset) {
-                for name in names {
-                    let _ = writeln!(out, "{:08X}                  {}:", offset, name);
-                }
-            }
-
-            // Determine chunk size: up to 8 bytes, but break at the next split point
-            let max_end = core::cmp::min(i + 8, bytes.len());
-            let mut chunk_end = max_end;
-
-            // Check if any split point falls within (offset+1..offset+chunk_len)
-            let range_end = offset + (max_end - i) as u64;
-            if range_end > offset + 1 {
-                for &split_off in split_offsets.range((offset + 1)..range_end) {
-                    let split_at = (split_off - base) as usize;
-                    if split_at < chunk_end && split_at > i {
-                        chunk_end = split_at;
-                        break;
-                    }
-                }
-            }
-
-            let chunk = &bytes[i..chunk_end];
-            let hex: String = chunk.iter().fold(String::new(), |mut acc, b| {
-                let _ = write!(acc, "{:02X}", b);
-                acc
-            });
-
-            // Look up source annotation for this offset
-            if let Some(source_text) = source_at.get(&offset) {
-                let _ = writeln!(out, "{:08X}  {:<16}  {}", offset, hex, source_text);
-            } else {
-                let _ = writeln!(out, "{:08X}  {:<16}", offset, hex);
-            }
-
-            let chunk_len = chunk.len();
-            i += chunk_len;
-            offset += chunk_len as u64;
-        }
-
-        // Print labels at the very end (e.g. a label after the last instruction)
-        if let Some(names) = label_at.get(&offset) {
-            for name in names {
-                let _ = writeln!(out, "{:08X}                  {}:", offset, name);
-            }
-        }
-
         out
+    }
+
+    /// Append the listing to a text writer without building a complete string.
+    ///
+    /// Returns an error immediately if the writer rejects output or the
+    /// image end is unrepresentable. A failing writer may retain a prefix.
+    ///
+    /// ```
+    /// use asm_kit::{Arch, Assembler};
+    /// let mut asm = Assembler::new(Arch::X86_64);
+    /// asm.enable_listing().emit("entry:\nnop").unwrap();
+    /// let result = asm.finish().unwrap();
+    /// let mut buffer = String::new();
+    /// result.write_listing(&mut buffer).unwrap();
+    /// assert_eq!(buffer, result.listing());
+    /// ```
+    pub fn write_listing(&self, out: &mut (impl core::fmt::Write + ?Sized)) -> core::fmt::Result {
+        let base = self.base_address;
+        let end = base
+            .checked_add(self.bytes.len() as u64)
+            .ok_or(core::fmt::Error)?;
+        let mut labels: Vec<_> = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, (name, address))| {
+                let at = if self.tagged_labels.binary_search(&i).is_ok() {
+                    *address & !1
+                } else {
+                    *address
+                };
+                (at, name.as_str())
+            })
+            .filter(|(at, _)| (base..=end).contains(at))
+            .collect();
+        labels.sort_unstable();
+        let mut labels = labels.into_iter().peekable();
+        // Annotations are emitted in fragment order. Zero-sized fragments
+        // can share an address, in which case the last annotation wins.
+        let mut sources = self.source_annotations.iter().peekable();
+        let mut at = base;
+        loop {
+            while let Some((_, name)) = labels.next_if(|(pos, _)| *pos == at) {
+                writeln!(out, "{at:08X}                  {name}:")?;
+            }
+            if at == end {
+                return Ok(());
+            }
+            let mut annotation = None;
+            while let Some((pos, text)) = sources.next_if(|(pos, _)| *pos <= at) {
+                if *pos == at && !text.is_empty() {
+                    annotation = Some(text);
+                }
+            }
+            let next = labels
+                .peek()
+                .map_or(end, |x| x.0)
+                .min(sources.peek().map_or(end, |x| x.0))
+                .min(at.saturating_add(8));
+            let chunk = &self.bytes[(at - base) as usize..(next - base) as usize];
+            write!(out, "{at:08X}  ")?;
+            for byte in chunk {
+                write!(out, "{byte:02X}")?;
+            }
+            out.write_str(&"                "[chunk.len() * 2..])?;
+            if let Some(text) = annotation {
+                write!(out, "  {text}")?;
+            }
+            out.write_char('\n')?;
+            at = next;
+        }
     }
 }
 
@@ -339,7 +331,7 @@ pub struct ResourceLimits {
     pub max_output_bytes: usize,
     /// Maximum accumulated errors before bailing. Default: 64.
     pub max_errors: usize,
-    /// Maximum macro expansion recursion depth. Default: 256.
+    /// Maximum macro expansion recursion depth. Default: 32.
     pub max_recursion_depth: usize,
     /// Maximum input source bytes per `emit()` call. Default: 64 MiB.
     /// Guards against multi-gigabyte inputs consuming unbounded memory
@@ -402,7 +394,7 @@ pub struct Assembler {
     opt_level: OptLevel,
     linker: Linker,
     /// Preprocessor for macros, conditionals, and loops.
-    preprocessor: Preprocessor,
+    pub(crate) preprocessor: Preprocessor,
     /// Accumulated errors for multi-error mode.
     errors: Vec<AsmError>,
     /// Maps linker fragment index → source text for listing.
@@ -622,11 +614,20 @@ impl Assembler {
         let expanded = self.preprocessor.process(source)?;
         // Statements are consumed as they are parsed rather than collected
         // into a `Vec` first: `Statement` stores its operand list inline, so
-        // buffering a whole program costs hundreds of bytes per instruction
-        // and makes peak memory proportional to the source rather than to the
-        // output it produces.
-        //
-        let tokens = lexer::tokenize_with_syntax(&expanded, self.syntax)?;
+        // avoiding a second program-sized statement buffer. The token vector
+        // and expanded source still scale with the current submission.
+        let mut tokens =
+            lexer::tokenize_with_syntax(&expanded, self.syntax).map_err(|mut error| {
+                if let Some(trace) = &self.preprocessor.trace {
+                    trace.tag_error(&mut error);
+                }
+                error
+            })?;
+        if let Some(trace) = &self.preprocessor.trace {
+            for token in &mut tokens {
+                trace.tag(&mut token.span);
+            }
+        }
         // Read the dialect out before the closure takes `self` mutably.
         let (arch, syntax) = (self.arch, self.syntax);
         parser::parse_streaming(&tokens, arch, syntax, |mut stmt| {
@@ -956,19 +957,24 @@ impl Assembler {
 
         let (bytes, mut labels, relocations, offsets) = self.linker.resolve()?;
 
-        // Set LSB on Thumb function label addresses for interworking
-        for (name, addr) in labels.iter_mut() {
-            if self.thumb_labels.iter().any(|t| t == name) {
-                *addr |= 1;
-            }
-        }
-
         // `label_address()` binary-searches this slice. The linker already
         // yields labels in name order (it stores them in a `BTreeMap`), so
         // this is a linear-time confirmation of the invariant rather than a
         // real sort — but it keeps the invariant local to where it is relied
         // upon instead of spread across two modules.
         labels.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        let mut tagged_labels = Vec::new();
+        for name in &self.thumb_labels {
+            if let Ok(index) = labels.binary_search_by(|(label, _)| label.cmp(name)) {
+                let address = &mut labels[index].1;
+                if *address & 1 == 0 {
+                    *address |= 1;
+                    tagged_labels.push(index);
+                }
+            }
+        }
+        tagged_labels.sort_unstable();
 
         // Enforce output size limit
         if bytes.len() > self.resource_limits.max_output_bytes {
@@ -978,29 +984,19 @@ impl Assembler {
             });
         }
 
-        // Build source annotations: map fragment index → output offset,
-        // then look up the source text for each annotated fragment.
-        let source_annotations = self.build_source_annotations(&offsets);
-
+        let source_annotations = self
+            .fragment_annotations
+            .into_iter()
+            .map(|(index, text)| (offsets[index], text))
+            .collect();
         Ok(AssemblyResult {
             bytes,
             labels,
             relocations,
             base_address: base,
             source_annotations,
+            tagged_labels,
         })
-    }
-
-    /// Build source text annotations by mapping fragment indices to output
-    /// offsets and extracting the source text from the stored source strings.
-    fn build_source_annotations(&self, offsets: &[u64]) -> Vec<(u64, String)> {
-        let mut annotations = Vec::new();
-        for &(frag_idx, ref text) in &self.fragment_annotations {
-            if frag_idx < offsets.len() {
-                annotations.push((offsets[frag_idx], text.clone()));
-            }
-        }
-        annotations
     }
 
     /// Process one parsed statement.

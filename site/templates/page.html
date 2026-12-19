@@ -1,8 +1,6 @@
 {% extends "base.html" %}
-{% import "docs-base.html" as docs %}
 
 {% block head %}
-{#- Breadcrumbs help search engines render the section path under the result. -#}
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -17,7 +15,8 @@
 
 {% block content %}
 <div class="wrap docs-layout">
-  {{ docs::sidebar(current=page.permalink) }}
+  {% set current = page.permalink %}
+  {% include "docs-base.html" %}
   <article class="prose">
     <h1>{{ page.title }}</h1>
     {%- if page.description %}<p class="lede">{{ page.description }}</p>{% endif %}
@@ -27,6 +26,7 @@
       <a href="{{ config.extra.repo }}/edit/main/site/content/{{ page.relative_path }}">Improve this page on GitHub</a>
     </p>
   </article>
-  {{ docs::toc(headings=page.toc) }}
+  {% set headings = page.toc %}
+  {% include "toc.html" %}
 </div>
 {% endblock content %}

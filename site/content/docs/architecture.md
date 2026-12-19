@@ -47,6 +47,8 @@ Source Text
 
 ### Preprocessor
 
+The optional diagnostic session indexes original lines during expansion. Ordinary lines keep their byte positions. Generated lines refer to the outer invocation and can carry a related macro definition. The source buffers stay with the caller.
+
 The preprocessor operates on raw source text **before** the lexer. It performs
 text-level expansion of macros, loops, and conditional assembly directives.
 
@@ -55,7 +57,7 @@ text-level expansion of macros, loops, and conditional assembly directives.
 - Default parameter values (`.macro name reg=rax`)
 - Variadic parameters (`:vararg`) for collecting remaining arguments
 - Unique label generation via `\@` counter
-- Recursive expansion with bounded depth (256 levels)
+- Recursive expansion with bounded depth (32 levels by default)
 
 **Repeat loops**:
 - `.rept count` / `.endr` — repeat body `count` times
@@ -117,7 +119,7 @@ The parser consumes `&[Token<'_>]` and produces `Vec<Statement>`. It handles:
 The parser is a simple recursive-descent parser producing flat IR statements.
 `Instruction` fields are fully stack-allocated: `Mnemonic` (inline `[u8; 24]`),
 `OperandList` (inline `[Operand; 6]`), `PrefixList` (inline `[Prefix; 4]`) —
-yielding **zero heap allocations** per instruction.
+reducing allocation for common operands. Owned strings and the token vector can still allocate.
 
 #### Constant Expression Evaluator
 
@@ -165,8 +167,8 @@ to enable by default: output is shorter, but never behaves differently.
 | Pattern | Replacement | Savings | Level |
 |:--------|:------------|:--------|:------|
 | `mov reg64, small_imm` (0 ≤ imm ≤ u32::MAX) | `mov reg32, imm32` | 7 → 5 bytes | `Size` |
-| `and reg64, u32_imm` | `and reg32, u32_imm` | 1 byte (REX removed) | `Size` |
-| `and reg, reg` (same register) | `test reg, reg` | Same size, drops the register write | `Size` |
+| `and reg64, mask` | `and reg32, mask` | Up to 1 byte for masks in 0..=0x7fff_ffff | `Size` |
+| `and reg, reg` (same register) | `test reg, reg` | Same size, except 32-bit writes in long mode stay unchanged | `Size` |
 | `mov reg64, 0` / `mov reg32, 0` | `xor reg32, reg32` | 5–7 → 2 bytes | `Aggressive` |
 
 The zero idiom sits at `Aggressive` because `xor` writes FLAGS and `mov` does
@@ -283,92 +285,18 @@ The linker collects encoded fragments and resolves references:
 2. Each iteration checks displacements
 3. Out-of-range branches promoted to long form
 4. Growth is monotonic — once promoted, never shrinks
-5. Guaranteed convergence (max 100 iterations)
+5. Return an error if layout has not converged after 100 iterations
 
-**Relocations** — 17 relocation kinds across all architectures:
+### Relocation inventory
 
-| Kind | Architecture | Description |
-|:-----|:-------------|:------------|
-| `X86Relative` | x86 | RIP-relative displacement |
-| `Absolute` | All | Raw LE byte write (1–8 bytes) |
-| `ArmBranch24` | ARM32 | B/BL 24-bit offset |
-| `ArmLdrLit` | ARM32 | LDR literal 12-bit |
-| `Aarch64Jump26` | AArch64 | B/BL 26-bit offset |
-| `Aarch64Branch19` | AArch64 | B.cond/CBZ/CBNZ |
-| `Aarch64Branch14` | AArch64 | TBZ/TBNZ |
-| `RvJal20` | RISC-V | JAL 21-bit J-type |
-| `RvBranch12` | RISC-V | B-type 13-bit |
-| `RvAuipc20` | RISC-V | AUIPC+JALR pair |
-| `ThumbBranch8/11` | Thumb | 16-bit branches |
-| `ThumbBl/BranchW` | Thumb | 32-bit branches |
+The all-feature build exposes 23 kinds. A build with fewer backends exposes a subset.
 
-## Encoding Format Reference
+| Backend | Kinds |
+|---|---|
+| Common | `Absolute`, `X86Relative` |
+| ARM32 | `ArmBranch24`, `ArmLdrLit`, `ArmAdr` |
+| Thumb | `ThumbBranch8`, `ThumbBranch11`, `ThumbBl`, `ThumbBranchW`, `ThumbCondBranchW`, `ThumbLdrLit8` |
+| AArch64 | `Aarch64Jump26`, `Aarch64Branch19`, `Aarch64Branch14`, `Aarch64LdrLit19`, `Aarch64Adr21`, `Aarch64Adrp`, `Aarch64AdrpAddPair` |
+| RISC-V | `RvJal20`, `RvBranch12`, `RvAuipc20`, `RvCBranch8`, `RvCJump11` |
 
-### x86-64 Instruction Format
-
-```
-┌────────┬────┬───────┬─────┬──────────────┬───────────┐
-│ Prefix │REX │Opcode │ModRM│     SIB      │Disp/Imm   │
-│ (opt)  │opt │1-3 B  │(opt)│    (opt)     │  (opt)    │
-└────────┴────┴───────┴─────┴──────────────┴───────────┘
-```
-
-### REX Prefix (0x40–0x4F)
-
-```
-  0  1  0  0  W  R  X  B
-                │  │  │  └─ Extension of ModRM.rm or SIB.base
-                │  │  └──── Extension of SIB.index
-                │  └─────── Extension of ModRM.reg
-                └────────── 64-bit operand size
-```
-
-### ModR/M Byte
-
-```
-  mod   reg/opcode   r/m
-  [7:6]   [5:3]     [2:0]
-```
-
-- `mod=00`: `[r/m]` (no displacement)
-- `mod=01`: `[r/m + disp8]`
-- `mod=10`: `[r/m + disp32]`
-- `mod=11`: register direct
-
-### SIB Byte
-
-```
-  scale   index   base
-  [7:6]   [5:3]   [2:0]
-```
-
-Required when using RSP/R12 as base or scaled index addressing.
-
-## Testing Strategy
-
-Correctness for an assembler means the bytes mean what the source said. That
-cannot be established by comparing output to itself, so most of the effort goes
-into checking it against something independent.
-
-| Layer | What it establishes |
-|:------|:--------------------|
-| **Unit tests** | Per-module behaviour, including exact encodings |
-| **Integration tests** | End-to-end behaviour through the public API |
-| **Encoding cross-validation** | Each instruction is assembled standalone and decoded back by iced-x86 (x86/x86-64), bad64 and yaxpeax-arm (AArch64/ARM/Thumb), and riscv-decode (RISC-V) |
-| **Relocation cross-validation** | Branch displacements are swept across each encoding's full range — the sign boundary and both extremes included — and the address the reference decoder computes is compared to the intended target |
-| **Differential fuzzing** | A fuzz target generates a branch to a known address and asks a decoder where it actually goes |
-| **Panic fuzzing** | Per-architecture `cargo-fuzz` targets assert the assembler never panics on arbitrary input |
-| **Property-based** | proptest: determinism, absence of panics, output length bounds |
-| **Documentation** | Every instruction in the ISA reference pages is assembled by a test, so the docs cannot drift from the implementation |
-| **Coverage** | 80% line minimum, enforced in CI |
-
-Two of these deserve emphasis, because the bugs they catch are invisible to the
-others. Encoding tests assemble one instruction at a time, so they never
-exercise the linker; relocation cross-validation does. And a relocation bug is
-typically correct near zero displacement and wrong far away, so only a sweep
-across the full range — or a fuzzer choosing displacements adversarially — will
-find it.
-
-The crate builds with zero warnings under `clippy -D warnings`, and
-`#![forbid(unsafe_code)]` makes memory safety a property of the build rather
-than of the test suite.
+Thumb function symbols carry the interworking bit. Listings place labels at their physical byte offsets. Layout fails if the exclusive end of the image cannot fit in a 64-bit address.

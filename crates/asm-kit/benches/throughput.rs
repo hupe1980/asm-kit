@@ -12,7 +12,7 @@
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use std::hint::black_box;
 
-use asm_kit::{assemble, Arch, Assembler};
+use asm_kit::{assemble, Arch};
 
 // ─── Single-Instruction Latency ──────────────────────────────────────────────
 
@@ -286,42 +286,21 @@ ret
 
 // ─── Builder API vs One-Shot API ──────────────────────────────────────────────
 
+mod support;
+
 fn bench_builder_vs_oneshot(c: &mut Criterion) {
-    let mut group = c.benchmark_group("api_comparison");
-
-    let source = "mov rax, 1\nadd rax, rbx\nsub rcx, rdx\nret";
-
-    group.bench_function("oneshot_4_insn", |b| {
-        b.iter(|| assemble(black_box(source), Arch::X86_64).unwrap())
-    });
-
-    group.bench_function("builder_4_insn", |b| {
-        b.iter(|| {
-            let mut asm = Assembler::new(Arch::X86_64);
-            asm.emit(black_box("mov rax, 1")).unwrap();
-            asm.emit(black_box("add rax, rbx")).unwrap();
-            asm.emit(black_box("sub rcx, rdx")).unwrap();
-            asm.emit(black_box("ret")).unwrap();
-            let result = asm.finish().unwrap();
-            black_box(result.bytes());
-        })
-    });
-
-    // Builder with base address
-    group.bench_function("builder_4_insn_at_base", |b| {
-        b.iter(|| {
-            let mut asm = Assembler::new(Arch::X86_64);
-            asm.base_address(0x400000);
-            asm.emit(black_box("mov rax, 1")).unwrap();
-            asm.emit(black_box("add rax, rbx")).unwrap();
-            asm.emit(black_box("sub rcx, rdx")).unwrap();
-            asm.emit(black_box("ret")).unwrap();
-            let result = asm.finish().unwrap();
-            black_box(result.bytes());
-        })
-    });
-
-    group.finish();
+    support::validate_split();
+    for (group_name, cases) in [
+        ("api_comparison", support::CASES.as_slice()),
+        ("split_comparison", support::SPLIT_CASES.as_slice()),
+    ] {
+        let mut group = c.benchmark_group(group_name);
+        for &(name, case) in cases {
+            support::validate(&support::run(case));
+            group.bench_function(name, |b| b.iter(|| support::run(case)));
+        }
+        group.finish();
+    }
 }
 
 // ─── Realistic Workloads ──────────────────────────────────────────────────────
@@ -404,6 +383,31 @@ ret
     group.finish();
 }
 
+// Keep assembly outside timing. Only output ownership changes.
+fn bench_listing(c: &mut Criterion) {
+    let mut asm = asm_kit::Assembler::new(Arch::X86_64);
+    asm.enable_listing();
+    for i in 0..256 {
+        asm.emit(&format!("row_{i}:\nnop\n")).unwrap();
+    }
+    let result = asm.finish().unwrap();
+    let mut buffer = String::new();
+    result.write_listing(&mut buffer).unwrap();
+    assert_eq!(buffer, result.listing());
+    assert_eq!(buffer.lines().count(), 512);
+    let mut group = c.benchmark_group("listing");
+    group.throughput(Throughput::Bytes(buffer.len() as u64));
+    group.bench_function("owned", |b| b.iter(|| black_box(&result).listing()));
+    group.bench_function("reuse", |b| {
+        b.iter(|| {
+            buffer.clear();
+            black_box(&result).write_listing(&mut buffer).unwrap();
+            black_box(buffer.as_str());
+        })
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_single_instruction,
@@ -413,5 +417,6 @@ criterion_group!(
     bench_preprocessor,
     bench_builder_vs_oneshot,
     bench_realistic,
+    bench_listing,
 );
 criterion_main!(benches);

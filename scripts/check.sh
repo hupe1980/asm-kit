@@ -57,7 +57,7 @@ run_check() {
 
 ensure_target() {
   local target="$1"
-  if ! rustup target list --installed | grep -q "$target"; then
+  if ! grep -Fxq "$target" <<< "$(rustup target list --installed)"; then
     echo -e "  ${YELLOW}Installing target $target...${RESET}"
     rustup target add "$target"
   fi
@@ -70,10 +70,10 @@ export RUSTFLAGS="${RUSTFLAGS:--Dwarnings}"
 run_check "rustfmt" cargo fmt --all -- --check
 
 # ── Clippy ─────────────────────────────────────────────────
-run_check "clippy" cargo clippy --workspace --all-features -- -D warnings
+run_check "clippy" cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 
 # ── Tests ──────────────────────────────────────────────────
-run_check "tests" cargo test --workspace --all-features
+run_check "tests" cargo test --locked --workspace --all-features
 
 # ── no_std build ───────────────────────────────────────────
 step "no_std build"
@@ -86,6 +86,9 @@ else
   fail "no_std build"
 fi
 
+run_check "consumer recipes" scripts/check-recipes.sh
+run_check "packaged consumers" scripts/check-recipes.sh --packaged
+
 # ── WASM build ─────────────────────────────────────────────
 step "WASM build"
 ensure_target wasm32-unknown-unknown
@@ -96,17 +99,23 @@ else
 fi
 
 # ── WASM tests ─────────────────────────────────────────────
-step "WASM tests"
-if command -v wasm-bindgen &>/dev/null; then
-  if WASM_BINDGEN_TEST_ONLY_NODE=1 \
-      cargo test -p asm-kit --target wasm32-unknown-unknown \
-      --test wasm_integration --features "x86,x86_64,arm,aarch64,riscv"; then
-    pass "WASM tests"
-  else
-    fail "WASM tests"
+version=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+runner=""
+for candidate in "$PWD/target/local-wasm/bin/wasm-bindgen-test-runner" "$(command -v wasm-bindgen-test-runner || true)"; do
+  if [[ -x "$candidate" && "$("$candidate" --version)" == "wasm-bindgen-test-runner $version" ]]; then
+    runner="$candidate"
+    break
   fi
+done
+if [[ -z "$runner" ]]; then
+  step "WASM tests"
+  echo "WASM tests need wasm-bindgen-test-runner $version. Install it locally with"
+  echo "cargo install wasm-bindgen-cli --version '=$version' --locked --bin wasm-bindgen-test-runner --root target/local-wasm"
+  fail "WASM tests"
 else
-  skip "skipped (install: cargo install wasm-bindgen-cli)"
+  run_check "WASM tests" env WASM_BINDGEN_TEST_ONLY_NODE=1 PATH="${runner%/*}:$PATH" \
+    cargo test --locked -p asm-kit --target wasm32-unknown-unknown \
+    --test wasm_integration --features "x86,x86_64,arm,aarch64,riscv"
 fi
 
 # ── Documentation ──────────────────────────────────────────
@@ -143,27 +152,20 @@ else
 fi
 
 # ── Publish dry-run ────────────────────────────────────────
-run_check "publish dry-run" cargo publish -p asm-kit --dry-run --allow-dirty
+run_check "release metadata tests" python3 scripts/test_release.py
+run_check "paired publish dry-run" python3 scripts/check-release.py
 
 # ── Slow checks (skip with --quick) ───────────────────────
 if ! $QUICK; then
 
   # ── MSRV ───────────────────────────────────────────────
-  step "MSRV (1.75)"
-  if rustup toolchain list | grep -q "1\.75"; then
-    if cargo +1.75 check --workspace --all-features; then
-      pass "MSRV (1.75)"
-    else
-      fail "MSRV (1.75)"
-    fi
-  elif rustup toolchain list | grep -q "1\.75\.0"; then
-    if cargo +1.75.0 check --workspace --all-features; then
-      pass "MSRV (1.75)"
-    else
-      fail "MSRV (1.75)"
-    fi
+  installed=$(rustup toolchain list)
+  if grep -q '^1\.75\.0-' <<< "$installed"; then
+    run_check "MSRV (1.75)" cargo +1.75.0 check --locked --workspace --all-features
+  elif grep -q '^1\.75-' <<< "$installed"; then
+    run_check "MSRV (1.75)" cargo +1.75 check --locked --workspace --all-features
   else
-    skip "skipped (install: rustup toolchain install 1.75)"
+    skip "MSRV (install: rustup toolchain install 1.75.0)"
   fi
 
   # ── Coverage ───────────────────────────────────────────

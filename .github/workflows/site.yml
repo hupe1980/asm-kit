@@ -1,10 +1,5 @@
 name: Site
 
-# Builds the Zola documentation site and publishes it to GitHub Pages.
-#
-# Pull requests build but do not deploy, so a broken template or dead internal
-# link fails review rather than the live site.
-
 on:
   push:
     branches: [main]
@@ -29,15 +24,13 @@ jobs:
     name: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zola
         uses: taiki-e/install-action@v2
         with:
           tool: zola@0.22.1
 
-      # `zola check` validates every internal link and, on a PR, external ones
-      # too — a moved page is caught here rather than by a reader.
       - name: Check links
         working-directory: site
         run: zola check

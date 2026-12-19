@@ -1,7 +1,7 @@
 [package]
 name = "asm-kit-macros"
 description = "Compile-time assembly proc-macros for asm-kit"
-keywords = ["assembler", "macro", "shellcode", "compile-time"]
+keywords = ["assembler", "macro", "codegen", "compile-time"]
 categories = ["development-tools", "encoding"]
 readme = "README.md"
 version.workspace = true
@@ -9,9 +9,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 
 [lib]
 proc-macro = true
 
 [dependencies]
-asm-kit = { version = "0.2.1", path = "../asm-kit", default-features = true }
+asm-kit = { version = "=0.3.0", path = "../asm-kit", default-features = true }

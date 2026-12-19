@@ -12,10 +12,11 @@
 //! - **Immediate narrowing**: `mov r64, imm` where `imm` fits `u32` →
 //!   `mov r32, imm32` (writes to a 32-bit register zero-extend, so the 64-bit
 //!   result is unchanged); saves the REX.W byte.
-//! - **REX elimination**: `and r64, imm` where `imm` fits `u32` →
+//! - **REX elimination**: `and r64, imm` where `imm` is in `0..=i32::MAX` →
 //!   `and r32, imm32` (the result's upper 32 bits are zero either way).
 //! - **Test conversion**: `and reg, reg` → `test reg, reg` (`r & r == r`, so
-//!   the destination is unchanged, and both set FLAGS identically).
+//!   the destination is unchanged, and both set FLAGS identically). Excludes
+//!   32-bit writes in long mode, which also clear the upper half.
 //!
 //! FLAGS-clobbering (requires [`OptLevel::Aggressive`]):
 //!
@@ -49,7 +50,7 @@ pub fn optimize_instruction(instr: &mut Instruction, arch: Arch, level: OptLevel
     // State-preserving transforms.
     changed |= try_mov_imm32_narrow(instr, arch);
     changed |= try_rex_elimination(instr, arch);
-    changed |= try_test_conversion(instr);
+    changed |= try_test_conversion(instr, arch);
 
     changed
 }
@@ -150,16 +151,8 @@ fn try_mov_imm32_narrow(instr: &mut Instruction, arch: Arch) -> bool {
     false
 }
 
-/// `and r64, imm` where imm fits u32 → `and r32, imm32`
-///
-/// The AND operation with a non-negative immediate that fits in 32 bits will
-/// always clear the upper 32 bits of the result, making it equivalent to the
-/// 32-bit AND followed by zero-extension. This saves the REX.W byte (1 byte).
-///
-/// This is safe because AND with a u32 immediate always produces a result
-/// with upper 32 bits = 0, regardless of the register's original value.
-/// Other ALU operations (ADD, SUB, OR, XOR) are NOT generally safe to narrow
-/// because they may depend on or produce upper bits.
+/// Narrow only masks that clear bits 31 and above. Otherwise the sign
+/// flag can change, and the original immediate may require sign extension.
 fn try_rex_elimination(instr: &mut Instruction, arch: Arch) -> bool {
     if arch != Arch::X86_64 {
         return false;
@@ -185,9 +178,7 @@ fn try_rex_elimination(instr: &mut Instruction, arch: Arch) -> bool {
         _ => return false,
     };
 
-    // Only if the immediate fits in unsigned 32-bit (non-negative, ≤ 0xFFFFFFFF)
-    // AND with such a value always zeros the upper 32 bits.
-    if !(0..=0xFFFF_FFFF).contains(&imm) {
+    if !(0..=i128::from(i32::MAX)).contains(&imm) {
         return false;
     }
 
@@ -203,7 +194,7 @@ fn try_rex_elimination(instr: &mut Instruction, arch: Arch) -> bool {
 ///
 /// Both set flags identically, but `test` doesn't write the destination
 /// register, which can improve out-of-order execution.
-fn try_test_conversion(instr: &mut Instruction) -> bool {
+fn try_test_conversion(instr: &mut Instruction, arch: Arch) -> bool {
     if instr.mnemonic != "and" {
         return false;
     }
@@ -220,7 +211,8 @@ fn try_test_conversion(instr: &mut Instruction) -> bool {
         _ => return false,
     };
 
-    if r1 == r2 {
+    // TEST would preserve the high half that a 32-bit write clears.
+    if r1 == r2 && !(arch == Arch::X86_64 && r1.size_bits() == 32) {
         instr.mnemonic = Mnemonic::from("test");
         return true;
     }
@@ -393,11 +385,7 @@ mod tests {
                 Operand::Register(Register::Eax),
             ],
         );
-        assert!(optimize_instruction(
-            &mut instr,
-            Arch::X86_64,
-            OptLevel::Size
-        ));
+        assert!(optimize_instruction(&mut instr, Arch::X86, OptLevel::Size));
         assert_eq!(instr.mnemonic, "test");
     }
 
@@ -437,21 +425,27 @@ mod tests {
     }
 
     #[test]
-    fn rex_elim_and_r12_u32_max() {
-        // and r12, 0xFFFFFFFF → and r12d, 0xFFFFFFFF
-        let mut instr = make_instr(
-            "and",
-            alloc::vec![
-                Operand::Register(Register::R12),
-                Operand::Immediate(0xFFFF_FFFF),
-            ],
-        );
-        assert!(optimize_instruction(
-            &mut instr,
-            Arch::X86_64,
-            OptLevel::Size
-        ));
-        assert_eq!(instr.operands[0], Operand::Register(Register::R12d));
+    fn preserve_mask_sign_boundary() {
+        for (mask, narrow) in [
+            (0x7fff_ffff, true),
+            (0x8000_0000, false),
+            (0xffff_ffff, false),
+        ] {
+            let mut instr = make_instr(
+                "and",
+                alloc::vec![Operand::Register(Register::R12), Operand::Immediate(mask)],
+            );
+            assert_eq!(
+                optimize_instruction(&mut instr, Arch::X86_64, OptLevel::Size),
+                narrow
+            );
+            let reg = if narrow {
+                Register::R12d
+            } else {
+                Register::R12
+            };
+            assert_eq!(instr.operands[0], Operand::Register(reg));
+        }
     }
 
     #[test]

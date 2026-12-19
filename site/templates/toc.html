@@ -1,0 +1,10 @@
+{%- if headings | length > 1 %}
+  <nav class="toc" aria-label="On this page">
+    <p class="sidebar-title">On this page</p>
+    <ul>
+      {%- for h in headings %}
+      <li><a href="#{{ h.id }}">{{ h.title }}</a></li>
+      {%- endfor %}
+    </ul>
+  </nav>
+  {%- endif %}

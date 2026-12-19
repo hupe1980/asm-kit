@@ -3075,13 +3075,13 @@ fn optimizer_preserves_nonzero_mov() {
 }
 
 #[test]
-fn optimizer_and_eax_eax_to_test() {
-    let mut asm = Assembler::new(Arch::X86_64);
-    asm.optimize(OptLevel::Size);
-    asm.emit("and eax, eax\nret").unwrap();
-    let result = asm.finish().unwrap();
-    // test eax, eax = 85 C0, ret = C3
-    assert_eq!(result.bytes(), &[0x85, 0xC0, 0xC3]);
+fn optimizer_preserves_upper_half_clear() {
+    for level in [OptLevel::Size, OptLevel::Aggressive] {
+        let mut asm = Assembler::new(Arch::X86_64);
+        asm.optimize(level);
+        asm.emit("and eax, eax").unwrap();
+        assert_eq!(asm.finish().unwrap().bytes(), &[0x21, 0xc0]);
+    }
 }
 
 #[test]

@@ -57,6 +57,7 @@ fn replace_single_param(out: &mut String, body: &str, placeholder: &str, value: 
 struct MacroDef {
     /// Parameter names (without leading `\`).
     params: Vec<MacroParam>,
+    definition: Option<crate::Location>,
     /// The raw body text (lines between `.macro` and `.endm`).
     body: String,
 }
@@ -72,6 +73,7 @@ struct MacroParam {
 /// Preprocessor state.
 #[derive(Debug)]
 pub struct Preprocessor {
+    pub(crate) trace: Option<alloc::boxed::Box<crate::diagnostics::Trace>>,
     /// Defined macros: name → definition.
     macros: BTreeMap<String, Rc<MacroDef>>,
     /// Defined symbols for `.ifdef`/`.ifndef` (name → value).
@@ -96,6 +98,7 @@ impl Preprocessor {
     /// Create a new preprocessor.
     pub fn new() -> Self {
         Self {
+            trace: None,
             macros: BTreeMap::new(),
             symbols: BTreeMap::new(),
             expansion_counter: 0,
@@ -159,10 +162,21 @@ impl Preprocessor {
         // don't accumulate towards the limit across multiple emit() calls.
         self.iteration_count = 0;
         self.expanded_bytes = 0;
-        if !self.needs_expansion(source) {
+        let plain = !self.needs_expansion(source);
+        if let Some(trace) = &mut self.trace {
+            trace.begin(source, plain);
+        }
+        if plain {
             return Ok(Cow::Borrowed(source));
         }
-        self.expand_text(source).map(Cow::Owned)
+        self.expand_at(source, Some(0))
+            .map(Cow::Owned)
+            .map_err(|mut error| {
+                if let Some(trace) = &mut self.trace {
+                    trace.directive_error(&mut error);
+                }
+                error
+            })
     }
 
     /// Check whether the source text requires preprocessing.
@@ -204,13 +218,8 @@ impl Preprocessor {
                 || trimmed.starts_with(".irp\t")
                 || trimmed.starts_with(".irpc ")
                 || trimmed.starts_with(".irpc\t")
-                || trimmed.starts_with(".if ")
-                || trimmed.starts_with(".if\t")
-                || trimmed == ".if"
-                || trimmed.starts_with(".ifdef ")
-                || trimmed.starts_with(".ifdef\t")
-                || trimmed.starts_with(".ifndef ")
-                || trimmed.starts_with(".ifndef\t")
+                || conditional_start(trimmed)
+                || conditional_end(trimmed)
                 || trimmed == ".exitm"
             {
                 return true;
@@ -221,23 +230,37 @@ impl Preprocessor {
 
     /// Core expansion loop — processes one level of text.
     fn expand_text(&mut self, source: &str) -> Result<String, AsmError> {
-        self.recursion_depth += 1;
-        if self.recursion_depth > self.max_recursion_depth {
-            self.recursion_depth -= 1;
+        if let Some(trace) = &mut self.trace {
+            if let Some(site) = &mut trace.current.location {
+                site.generated = true;
+            }
+        }
+        self.expand_at(source, None)
+    }
+
+    fn expand_at(&mut self, source: &str, first: Option<usize>) -> Result<String, AsmError> {
+        let lines: Vec<&str> = source.lines().collect();
+        let mut output = String::new();
+        self.expand_lines(&lines, &mut output, first)?;
+        Ok(output)
+    }
+
+    fn expand_lines(
+        &mut self,
+        lines: &[&str],
+        output: &mut String,
+        first: Option<usize>,
+    ) -> Result<(), AsmError> {
+        if self.recursion_depth >= self.max_recursion_depth {
             return Err(AsmError::ResourceLimitExceeded {
                 resource: String::from("macro recursion depth"),
                 limit: self.max_recursion_depth,
             });
         }
-
-        let lines: Vec<&str> = source.lines().collect();
-        let mut output = String::new();
-        let mut i = 0;
-
-        let result = self.expand_text_inner(&lines, &mut output, &mut i);
+        self.recursion_depth += 1;
+        let result = self.expand_text_inner(lines, output, first);
         self.recursion_depth -= 1;
-        result?;
-        Ok(output)
+        result
     }
 
     /// Inner expansion logic (separated to ensure recursion_depth cleanup).
@@ -245,67 +268,84 @@ impl Preprocessor {
         &mut self,
         lines: &[&str],
         output: &mut String,
-        i: &mut usize,
+        first: Option<usize>,
     ) -> Result<(), AsmError> {
-        while *i < lines.len() {
-            let line = lines[*i];
+        let mut i = 0;
+        // Restore the enclosing invocation after a nested macro returns.
+        let enclosing = self.trace.as_ref().map(|trace| trace.current);
+        while i < lines.len() {
+            if let Some(trace) = &mut self.trace {
+                if let Some(start) = first {
+                    trace.select(start + i);
+                } else if let Some(site) = enclosing {
+                    trace.current = site;
+                }
+            }
+            let line = lines[i];
             let trimmed = line.trim();
 
             // --- Macro definition ---
             if trimmed.starts_with(".macro ") || trimmed.starts_with(".macro\t") {
-                let (macro_def, end_idx) = self.parse_macro_def(lines, *i)?;
-                let name = parse_macro_name(trimmed, *i)?;
+                let (macro_def, end_idx) = self.parse_macro_def(lines, i)?;
+                let name = parse_macro_name(trimmed, i)?;
                 self.macros.insert(name, Rc::new(macro_def));
-                *i = end_idx + 1;
+                i = end_idx + 1;
                 continue;
             }
 
             // --- .rept ---
             if trimmed.starts_with(".rept ") || trimmed.starts_with(".rept\t") {
-                let (body, end_idx) = collect_block(lines, *i, ".rept", ".endr")?;
-                let count = parse_rept_count(trimmed, *i)?;
+                let (body, end_idx) = collect_block(lines, i, ".rept", ".endr")?;
+                let count = parse_rept_count(trimmed, i)?;
                 let expanded = self.expand_rept(count, &body)?;
                 output.push_str(&expanded);
-                *i = end_idx + 1;
+                i = end_idx + 1;
                 continue;
             }
 
             // --- .irp ---
             if trimmed.starts_with(".irp ") || trimmed.starts_with(".irp\t") {
-                let (body, end_idx) = collect_block(lines, *i, ".irp", ".endr")?;
-                let (sym, values) = parse_irp_args(trimmed, *i)?;
+                let (body, end_idx) = collect_block(lines, i, ".irp", ".endr")?;
+                let (sym, values) = parse_irp_args(trimmed, i)?;
                 let expanded = self.expand_irp(&sym, &values, &body)?;
                 output.push_str(&expanded);
-                *i = end_idx + 1;
+                i = end_idx + 1;
                 continue;
             }
 
             // --- .irpc ---
             if trimmed.starts_with(".irpc ") || trimmed.starts_with(".irpc\t") {
-                let (body, end_idx) = collect_block(lines, *i, ".irpc", ".endr")?;
-                let (sym, chars) = parse_irpc_args(trimmed, *i)?;
+                let (body, end_idx) = collect_block(lines, i, ".irpc", ".endr")?;
+                let (sym, chars) = parse_irpc_args(trimmed, i)?;
                 let expanded = self.expand_irpc(&sym, &chars, &body)?;
                 output.push_str(&expanded);
-                *i = end_idx + 1;
+                i = end_idx + 1;
                 continue;
             }
 
-            // --- Conditional assembly ---
-            if trimmed.starts_with(".if ")
-                || trimmed.starts_with(".if\t")
-                || trimmed == ".if"
-                || trimmed.starts_with(".ifdef ")
-                || trimmed.starts_with(".ifdef\t")
-                || trimmed.starts_with(".ifndef ")
-                || trimmed.starts_with(".ifndef\t")
-            {
-                let (selected_body, end_idx) = self.process_conditional(lines, *i)?;
-                if !selected_body.is_empty() {
-                    let expanded = self.expand_text(&selected_body)?;
-                    output.push_str(&expanded);
+            if conditional_start(trimmed) {
+                let (selected, end) = self.process_conditional(lines, i).map_err(|mut error| {
+                    if let (Some(start), AsmError::Syntax { span, .. }) = (first, &mut error) {
+                        let index = start + span.line.saturating_sub(1) as usize;
+                        if let Some(trace) = &mut self.trace {
+                            trace.select(index);
+                        }
+                        span.line = index as u32 + 1;
+                    }
+                    error
+                })?;
+                if !selected.is_empty() {
+                    let origin = first.map(|n| n + selected.start);
+                    self.expand_lines(&lines[selected], output, origin)?;
                 }
-                *i = end_idx + 1;
+                i = end + 1;
                 continue;
+            }
+            if conditional_end(trimmed) {
+                return Err(AsmError::Syntax {
+                    msg: String::from("unexpected conditional directive"),
+                    span: line_span(first.unwrap_or(0) + i),
+                });
             }
 
             // --- .exitm (only meaningful inside macro expansion) ---
@@ -314,7 +354,7 @@ impl Preprocessor {
                     // At the top level, .exitm is meaningless — warn the user.
                     return Err(AsmError::Syntax {
                         msg: String::from(".exitm outside of macro expansion"),
-                        span: crate::error::Span::new((*i + 1) as u32, 1, 0, trimmed.len()),
+                        span: crate::error::Span::new((i + 1) as u32, 1, 0, trimmed.len()),
                     });
                 }
                 // Inside macro expansion, stop expanding this level
@@ -330,7 +370,7 @@ impl Preprocessor {
                 // Recursively expand the result
                 let re_expanded = self.expand_text(&expanded)?;
                 output.push_str(&re_expanded);
-                *i += 1;
+                i += 1;
                 continue;
             }
 
@@ -339,10 +379,13 @@ impl Preprocessor {
                 self.symbols.insert(name, val);
             }
 
+            if let Some(trace) = &mut self.trace {
+                trace.record();
+            }
             // Ordinary line — pass through
             output.push_str(line);
             output.push('\n');
-            *i += 1;
+            i += 1;
         }
 
         Ok(())
@@ -365,7 +408,14 @@ impl Preprocessor {
                 depth -= 1;
                 if depth == 0 {
                     let body = body_lines.join("\n");
-                    return Ok((MacroDef { params, body }, i));
+                    return Ok((
+                        MacroDef {
+                            params,
+                            body,
+                            definition: self.trace.as_ref().and_then(|t| t.current.location),
+                        },
+                        i,
+                    ));
                 }
             }
             body_lines.push(lines[i]);
@@ -422,6 +472,9 @@ impl Preprocessor {
     /// for parameter names or `@`.  This is O(M × log N) where M = body length
     /// and N = parameter count, versus the prior O(N × M) multi-pass approach.
     fn substitute_macro(&mut self, def: &MacroDef, args: &[String]) -> String {
+        if let Some(trace) = &mut self.trace {
+            trace.current.definition = def.definition;
+        }
         let counter = self.expansion_counter;
         self.expansion_counter += 1;
 
@@ -555,90 +608,80 @@ impl Preprocessor {
         self.expand_text(&raw)
     }
 
-    /// Process a conditional block (`.if`/`.ifdef`/`.ifndef`).
-    /// Returns the selected body text and the line index of `.endif`.
+    /// Select the first matching arm without copying its body or storing alternatives.
     fn process_conditional(
         &self,
         lines: &[&str],
         start: usize,
-    ) -> Result<(String, usize), AsmError> {
+    ) -> Result<(core::ops::Range<usize>, usize), AsmError> {
         let header = lines[start].trim();
-
-        // Determine the initial condition result
-        let condition = evaluate_condition(header, &self.symbols, start)?;
-
-        let mut branches: Vec<(bool, Vec<&str>)> = Vec::new();
-        let mut current_cond = condition;
-        let mut current_body: Vec<&str> = Vec::new();
-        let mut depth = 1usize;
-        let mut i = start + 1;
-
-        while i < lines.len() {
-            let trimmed = lines[i].trim();
-
-            // Nested conditional
-            if trimmed.starts_with(".if ")
-                || trimmed.starts_with(".if\t")
-                || trimmed == ".if"
-                || trimmed.starts_with(".ifdef ")
-                || trimmed.starts_with(".ifdef\t")
-                || trimmed.starts_with(".ifndef ")
-                || trimmed.starts_with(".ifndef\t")
-            {
-                depth += 1;
-                current_body.push(lines[i]);
-                i += 1;
-                continue;
-            }
-
-            if trimmed == ".endif" {
-                depth -= 1;
-                if depth == 0 {
-                    branches.push((current_cond, current_body));
-                    // Select first true branch
-                    for (cond, body) in &branches {
-                        if *cond {
-                            return Ok((body.join("\n"), i));
-                        }
-                    }
-                    return Ok((String::new(), i));
-                }
-                current_body.push(lines[i]);
-                i += 1;
-                continue;
-            }
-
-            if depth == 1
-                && (trimmed == ".else"
-                    || trimmed.starts_with(".elseif ")
-                    || trimmed.starts_with(".elseif\t"))
-            {
-                branches.push((current_cond, core::mem::take(&mut current_body)));
-                if trimmed == ".else" {
-                    // .else is true if no prior branch was taken
-                    current_cond = !branches.iter().any(|(c, _)| *c);
-                } else {
-                    // .elseif expr
-                    let expr_str = trimmed.strip_prefix(".elseif").unwrap().trim();
-                    current_cond = if branches.iter().any(|(c, _)| *c) {
-                        false // A prior branch was already taken
-                    } else {
-                        eval_simple_expr(expr_str, &self.symbols) != 0
-                    };
-                }
-                i += 1;
-                continue;
-            }
-
-            current_body.push(lines[i]);
-            i += 1;
+        if matches!(header, ".if" | ".ifdef" | ".ifndef") {
+            return Err(AsmError::Syntax {
+                msg: String::from("missing conditional operand"),
+                span: line_span(start),
+            });
         }
-
+        let mut active = evaluate_condition(header, &self.symbols, start)?;
+        let mut body = start + 1;
+        let mut selected = None;
+        let mut seen_else = false;
+        let mut depth = 0;
+        for (i, line) in lines.iter().enumerate().skip(body) {
+            let text = line.trim();
+            if conditional_start(text) {
+                depth += 1;
+                continue;
+            }
+            if depth > 0 {
+                if text == ".endif" {
+                    depth -= 1;
+                }
+                continue;
+            }
+            if !conditional_end(text) {
+                continue;
+            }
+            if active {
+                selected = Some(body..i);
+            }
+            if text == ".endif" {
+                return Ok((selected.unwrap_or(0..0), i));
+            }
+            if seen_else || text == ".elseif" {
+                let msg = if seen_else {
+                    "unexpected alternative after .else"
+                } else {
+                    "missing .elseif expression"
+                };
+                return Err(AsmError::Syntax {
+                    msg: String::from(msg),
+                    span: line_span(i),
+                });
+            }
+            seen_else = text == ".else";
+            active = selected.is_none()
+                && (seen_else
+                    || eval_simple_expr(text[".elseif".len()..].trim(), &self.symbols) != 0);
+            body = i + 1;
+        }
         Err(AsmError::Syntax {
             msg: String::from("unterminated conditional (missing .endif)"),
             span: line_span(start),
         })
     }
+}
+
+fn conditional_start(text: &str) -> bool {
+    matches!(
+        text.split_ascii_whitespace().next(),
+        Some(".if" | ".ifdef" | ".ifndef")
+    )
+}
+
+fn conditional_end(text: &str) -> bool {
+    matches!(text, ".endif" | ".else" | ".elseif")
+        || text.starts_with(".elseif ")
+        || text.starts_with(".elseif\t")
 }
 
 impl Default for Preprocessor {

@@ -1,12 +1,4 @@
-{% extends "base.html" %}
-
-{#- Shared chrome for every documentation page: a sidebar built from the docs
-    section tree, plus a table of contents for the current page. Both are
-    derived from content rather than hand-maintained, so adding a page cannot
-    leave the navigation stale. -#}
-
-{% macro sidebar(current) %}
-  {%- set docs = get_section(path="docs/_index.md") -%}
+{%- set docs = get_section(path="docs/_index.md") -%}
   <nav class="sidebar" aria-label="Documentation">
     <p class="sidebar-title">Guide</p>
     <ul>
@@ -26,17 +18,3 @@
     </ul>
     {%- endfor %}
   </nav>
-{% endmacro sidebar %}
-
-{% macro toc(headings) %}
-  {%- if headings | length > 1 %}
-  <nav class="toc" aria-label="On this page">
-    <p class="sidebar-title">On this page</p>
-    <ul>
-      {%- for h in headings %}
-      <li><a href="#{{ h.id }}">{{ h.title }}</a></li>
-      {%- endfor %}
-    </ul>
-  </nav>
-  {%- endif %}
-{% endmacro toc %}

@@ -51,6 +51,9 @@ impl Span {
 
 impl fmt::Display for Span {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line == 0 {
+            return f.write_str("<unknown>");
+        }
         write!(f, "{}:{}", self.line, self.col)
     }
 }
@@ -141,7 +144,7 @@ pub enum AsmError {
         first_span: Span,
     },
 
-    /// Branch target is out of range even after relaxation.
+    /// Branch or literal target is out of range even after relaxation.
     BranchOutOfRange {
         /// The target label name.
         label: String,
@@ -153,13 +156,13 @@ pub enum AsmError {
         span: Span,
     },
 
-    /// A branch target is not aligned to the granularity its encoding can
+    /// A branch or literal target is not aligned to the granularity its encoding can
     /// represent.
     ///
     /// PC-relative branches store their displacement pre-scaled — AArch64
     /// shifts right by 2, Thumb and RISC-V by 1 — so the low bits of an
     /// unaligned target have nowhere to go. Truncating them would silently
-    /// branch somewhere other than the label.
+    /// reference an address other than the label.
     MisalignedBranchTarget {
         /// The target label name.
         label: String,
@@ -247,7 +250,7 @@ impl fmt::Display for AsmError {
             } => {
                 write!(
                     f,
-                    "{}: branch target '{}' out of range (displacement={}, max=±{})",
+                    "{}: target '{}' out of range (displacement={}, max=±{})",
                     span, label, disp, max
                 )
             }
@@ -259,7 +262,7 @@ impl fmt::Display for AsmError {
             } => {
                 write!(
                     f,
-                    "{}: branch target '{}' is not {}-byte aligned (displacement={})",
+                    "{}: target '{}' is not {}-byte aligned (displacement={})",
                     span, label, alignment, disp
                 )
             }
@@ -311,6 +314,7 @@ mod tests {
         let span = Span::dummy();
         assert_eq!(span.line, 0);
         assert_eq!(span.col, 0);
+        assert_eq!(format!("{span}"), "<unknown>");
     }
 
     #[test]
@@ -390,7 +394,7 @@ mod tests {
         };
         assert_eq!(
             format!("{}", err),
-            "1:1: branch target 'far_away' out of range (displacement=500000, max=±127)"
+            "1:1: target 'far_away' out of range (displacement=500000, max=±127)"
         );
     }
 

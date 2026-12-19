@@ -29,3 +29,17 @@ FINDINGS.md
 fuzz/corpus/
 fuzz/artifacts/
 fuzz/target/
+
+# Local Spec Kit and ThreatSpec workspace for Codex
+/.specify/
+/.agents/skills/speckit-*/
+/specs/
+
+# Local design notes and supporting evidence
+/concepts/
+
+# Local upstream reports
+/FEEDBACK_*.md
+
+# Python verification helpers
+/scripts/__pycache__/

@@ -513,7 +513,7 @@ impl Linker {
         let mut to_expand: Vec<usize> = Vec::new();
 
         for _iter in 0..MAX_RELAXATION_ITERS {
-            self.compute_offsets_into(&mut offsets);
+            self.compute_offsets_into(&mut offsets)?;
             self.check_layout_size(&offsets)?;
             to_expand.clear();
 
@@ -523,12 +523,18 @@ impl Linker {
                     short_relocation,
                     long_relocation,
                     is_long,
+                    span,
                     ..
                 } = frag
                 {
                     if !is_long {
                         let frag_end = offsets[i].wrapping_add(short_bytes.len() as u64);
-                        match self.resolve_label_with_offsets(&long_relocation.label, i, &offsets) {
+                        match self.resolve_label_with_offsets(
+                            &long_relocation.label,
+                            i,
+                            &offsets,
+                            *span,
+                        ) {
                             Ok(target) => {
                                 // Label addresses are caller-supplied and may
                                 // sit anywhere in the 64-bit space, so this
@@ -546,50 +552,60 @@ impl Linker {
                                         #[cfg(feature = "riscv")]
                                         RelocKind::RvBranch12 => {
                                             // B-type: PC-relative from instruction start
-                                            let pc_offset = disp + (short_bytes.len() as i64);
+                                            let pc_offset =
+                                                disp.wrapping_add(short_bytes.len() as i64);
                                             (-(1i64 << 12)..(1i64 << 12)).contains(&pc_offset)
                                         }
                                         #[cfg(feature = "riscv")]
                                         RelocKind::RvCBranch8 => {
                                             // CB-type c.beqz/c.bnez: ±256 B (9-bit signed)
-                                            let pc_offset = disp + (short_bytes.len() as i64);
+                                            let pc_offset =
+                                                disp.wrapping_add(short_bytes.len() as i64);
                                             (-(1i64 << 8)..(1i64 << 8)).contains(&pc_offset)
                                         }
                                         #[cfg(feature = "riscv")]
                                         RelocKind::RvCJump11 => {
                                             // CJ-type c.j: ±2 KB (12-bit signed)
-                                            let pc_offset = disp + (short_bytes.len() as i64);
+                                            let pc_offset =
+                                                disp.wrapping_add(short_bytes.len() as i64);
                                             (-(1i64 << 11)..(1i64 << 11)).contains(&pc_offset)
                                         }
                                         #[cfg(feature = "aarch64")]
                                         RelocKind::Aarch64Branch19 => {
                                             // B.cond / CBZ / CBNZ: ±1 MB (19-bit signed × 4)
-                                            let pc_offset = disp + (short_bytes.len() as i64);
+                                            let pc_offset =
+                                                disp.wrapping_add(short_bytes.len() as i64);
                                             (-(1i64 << 20)..(1i64 << 20)).contains(&pc_offset)
                                         }
                                         #[cfg(feature = "aarch64")]
                                         RelocKind::Aarch64Branch14 => {
                                             // TBZ / TBNZ: ±32 KB (14-bit signed × 4)
-                                            let pc_offset = disp + (short_bytes.len() as i64);
+                                            let pc_offset =
+                                                disp.wrapping_add(short_bytes.len() as i64);
                                             (-(1i64 << 15)..(1i64 << 15)).contains(&pc_offset)
                                         }
                                         #[cfg(feature = "aarch64")]
                                         RelocKind::Aarch64Adr21 => {
                                             // ADR: ±1 MB (21-bit signed)
-                                            let pc_offset = disp + (short_bytes.len() as i64);
+                                            let pc_offset =
+                                                disp.wrapping_add(short_bytes.len() as i64);
                                             (-(1i64 << 20)..(1i64 << 20)).contains(&pc_offset)
                                         }
                                         #[cfg(feature = "arm")]
                                         RelocKind::ThumbBranch8 => {
                                             // B<cond> narrow: signed 8-bit offset >> 1 → ±256 B
                                             // PC = instr + 4 in Thumb
-                                            let pc_offset = disp + (short_bytes.len() as i64);
+                                            let pc_offset = disp
+                                                .wrapping_add(short_bytes.len() as i64)
+                                                .wrapping_sub(4);
                                             (-(1i64 << 8)..(1i64 << 8)).contains(&pc_offset)
                                         }
                                         #[cfg(feature = "arm")]
                                         RelocKind::ThumbBranch11 => {
                                             // B narrow: signed 11-bit offset >> 1 → ±2 KB
-                                            let pc_offset = disp + (short_bytes.len() as i64);
+                                            let pc_offset = disp
+                                                .wrapping_add(short_bytes.len() as i64)
+                                                .wrapping_sub(4);
                                             (-(1i64 << 11)..(1i64 << 11)).contains(&pc_offset)
                                         }
                                         _ => (-128..=127).contains(&disp),
@@ -654,50 +670,56 @@ impl Linker {
     ///
     /// `offsets[fragments.len()]` is a sentinel for the total end address.
     /// Reuses the provided vector to avoid repeated allocation.
-    fn compute_offsets_into(&self, offsets: &mut Vec<u64>) {
+    fn compute_offsets_into(&self, offsets: &mut Vec<u64>) -> Result<(), AsmError> {
         offsets.clear();
         let mut current = self.base_address;
         for frag in &self.fragments {
             offsets.push(current);
-            match frag {
-                Fragment::Fixed { bytes, .. } => {
-                    current += bytes.len() as u64;
-                }
+            let (size, span) = match frag {
+                Fragment::Fixed { bytes, span, .. } => (bytes.len() as u64, span),
                 Fragment::Align {
                     alignment,
                     max_skip,
+                    span,
                     ..
                 } => {
-                    let a = *alignment as u64;
-                    if a > 1 {
-                        let aligned = current.div_ceil(a) * a;
-                        let padding = aligned - current;
-                        if max_skip.map_or(true, |ms| padding <= ms as u64) {
-                            current = aligned;
-                        }
+                    let a = u64::from(*alignment);
+                    if a <= 1 {
+                        continue;
                     }
+                    let remainder = current % a;
+                    if remainder == 0 {
+                        continue;
+                    }
+                    let padding = a - remainder;
+                    if max_skip.is_some_and(|max| padding > u64::from(max)) {
+                        continue;
+                    }
+                    (padding, span)
                 }
                 Fragment::Relaxable {
                     short_bytes,
                     long_bytes,
                     is_long,
+                    span,
                     ..
                 } => {
-                    if *is_long {
-                        current += long_bytes.len() as u64;
-                    } else {
-                        current += short_bytes.len() as u64;
-                    }
+                    let bytes = if *is_long { long_bytes } else { short_bytes };
+                    (bytes.len() as u64, span)
                 }
                 Fragment::Org { target, .. } => {
-                    if *target > current {
-                        current = *target;
-                    }
-                    // If target <= current, no advancement (error at emit time)
+                    // Backward origins are diagnosed during emission.
+                    current = current.max(*target);
+                    continue;
                 }
-            }
+            };
+            current = current.checked_add(size).ok_or_else(|| AsmError::Syntax {
+                msg: String::from("image end exceeds the address space"),
+                span: *span,
+            })?;
         }
         offsets.push(current);
+        Ok(())
     }
 
     // ── final emit ─────────────────────────────────────────
@@ -744,26 +766,13 @@ impl Linker {
                     }
                 }
 
-                Fragment::Align {
-                    alignment,
-                    fill,
-                    max_skip,
-                    use_nop,
-                    ..
-                } => {
-                    let a = *alignment as u64;
-                    if a > 1 {
-                        let current = offsets[i];
-                        let aligned = current.div_ceil(a) * a;
-                        let padding = (aligned - current) as usize;
-                        // skip if max_skip is exceeded
-                        if max_skip.is_some_and(|ms| padding > ms as usize) {
-                            // no padding emitted
-                        } else if *use_nop {
-                            emit_nop_padding(&mut output, padding);
-                        } else {
-                            output.extend(core::iter::repeat(*fill).take(padding));
-                        }
+                Fragment::Align { fill, use_nop, .. } => {
+                    // The layout already accounts for alignment and max_skip.
+                    let padding = (offsets[i + 1] - offsets[i]) as usize;
+                    if *use_nop {
+                        emit_nop_padding(&mut output, padding);
+                    } else {
+                        output.extend(core::iter::repeat(*fill).take(padding));
                     }
                 }
 
@@ -812,8 +821,12 @@ impl Linker {
                     } else {
                         // Short form — patch rel8 displacement (x86)
                         let frag_output_offset = output.len();
-                        let target =
-                            self.resolve_label_with_offsets(&long_relocation.label, i, &offsets)?;
+                        let target = self.resolve_label_with_offsets(
+                            &long_relocation.label,
+                            i,
+                            &offsets,
+                            *span,
+                        )?;
                         let frag_end = offsets[i].wrapping_add(short_bytes.len() as u64);
                         let disp = (target as i64)
                             .wrapping_sub(frag_end as i64)
@@ -883,7 +896,8 @@ impl Linker {
         from_fragment: usize,
         span: Span,
     ) -> Result<(), AsmError> {
-        let target_addr = self.resolve_label_with_offsets(&reloc.label, from_fragment, offsets)?;
+        let target_addr =
+            self.resolve_label_with_offsets(&reloc.label, from_fragment, offsets, span)?;
         let reloc_abs = frag_abs + reloc.offset as u64;
 
         match reloc.kind {
@@ -983,7 +997,7 @@ impl Linker {
             #[cfg(feature = "arm")]
             RelocKind::ArmBranch24 => {
                 // ARM32 B/BL: PC = instr_addr + 8, offset = (target - PC) >> 2, packed bits 23:0
-                let pc = reloc_abs + 8;
+                let pc = reloc_abs.wrapping_add(8);
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
@@ -1004,7 +1018,7 @@ impl Linker {
             #[cfg(feature = "arm")]
             RelocKind::ArmLdrLit => {
                 // ARM32 LDR Rd, label: PC = instr_addr + 8, 12-bit offset, U-bit (bit 23)
-                let pc = reloc_abs + 8;
+                let pc = reloc_abs.wrapping_add(8);
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
@@ -1028,43 +1042,32 @@ impl Linker {
                 // ARM32 ADR Rd, label → ADD/SUB Rd, PC, #rotated_imm
                 // PC = instr_addr + 8 (ARM pipeline)
                 // The data-processing immediate format uses 8-bit imm + 4-bit rotation
-                let pc = reloc_abs + 8;
+                let pc = reloc_abs.wrapping_add(8);
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
-                let abs_rel = rel.unsigned_abs() as u32;
-                let (op, imm8, rot) = if rel >= 0 {
-                    // ADD Rd, PC, #imm
-                    let (i, r) = encode_arm_imm_for_linker(abs_rel).ok_or_else(|| {
-                        AsmError::BranchOutOfRange {
-                            label: reloc.label.to_string(),
-                            disp: rel,
-                            max: 255, // max unrotated; actual range depends on pattern
-                            span,
-                        }
+                let (imm8, rot) = u32::try_from(rel.unsigned_abs())
+                    .ok()
+                    .and_then(encode_arm_imm_for_linker)
+                    .ok_or_else(|| AsmError::BranchOutOfRange {
+                        label: reloc.label.to_string(),
+                        disp: rel,
+                        max: 0xff00_0000,
+                        span,
                     })?;
-                    (0x4u32, i, r)
-                } else {
-                    // SUB Rd, PC, #imm
-                    let (i, r) = encode_arm_imm_for_linker(abs_rel).ok_or_else(|| {
-                        AsmError::BranchOutOfRange {
-                            label: reloc.label.to_string(),
-                            disp: rel,
-                            max: 255,
-                            span,
-                        }
-                    })?;
-                    (0x2u32, i, r)
-                };
+                let op = if rel >= 0 { 0x4 } else { 0x2 }; // ADD or SUB
                 let mut word = read_le32(bytes, reloc.offset, &reloc.label, span)?;
-                // Clear opcode (bits 24:21) and immediate field (bits 11:0)
-                word = (word & 0xF1F0_F000) | (op << 21) | ((rot as u32) << 8) | (imm8 as u32);
+                // Preserve I (bit 25), Rn = PC, Rd and condition bits.
+                word = (word & !((0xf << 21) | 0xfff))
+                    | (op << 21)
+                    | ((rot as u32) << 8)
+                    | (imm8 as u32);
                 bytes[reloc.offset..reloc.offset + 4].copy_from_slice(&word.to_le_bytes());
             }
             #[cfg(feature = "arm")]
             RelocKind::ThumbBranch8 => {
                 // Thumb conditional branch (16-bit): PC = instr + 4
-                let pc = reloc_abs + 4;
+                let pc = reloc_abs.wrapping_add(4);
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
@@ -1085,7 +1088,7 @@ impl Linker {
             #[cfg(feature = "arm")]
             RelocKind::ThumbBranch11 => {
                 // Thumb unconditional branch (16-bit): PC = instr + 4
-                let pc = reloc_abs + 4;
+                let pc = reloc_abs.wrapping_add(4);
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
@@ -1106,7 +1109,7 @@ impl Linker {
             #[cfg(feature = "arm")]
             RelocKind::ThumbBl => {
                 // Thumb-2 BL (32-bit): PC = instr + 4
-                let pc = reloc_abs + 4;
+                let pc = reloc_abs.wrapping_add(4);
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
@@ -1128,7 +1131,7 @@ impl Linker {
             #[cfg(feature = "arm")]
             RelocKind::ThumbBranchW => {
                 // Thumb-2 B.W (32-bit wide unconditional): PC = instr + 4
-                let pc = reloc_abs + 4;
+                let pc = reloc_abs.wrapping_add(4);
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
@@ -1150,7 +1153,7 @@ impl Linker {
             #[cfg(feature = "arm")]
             RelocKind::ThumbCondBranchW => {
                 // Thumb-2 B<cond>.W (32-bit wide conditional): PC = instr + 4
-                let pc = reloc_abs + 4;
+                let pc = reloc_abs.wrapping_add(4);
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
@@ -1181,11 +1184,11 @@ impl Linker {
             RelocKind::ThumbLdrLit8 => {
                 // Thumb LDR Rt, [PC, #imm8×4]: PC = (instr_addr + 4) & ~3
                 // Forward only, word-aligned, 0..1020 byte range
-                let pc = (reloc_abs + 4) & !3;
+                let pc = reloc_abs.wrapping_add(4) & !3;
                 let rel = (target_addr as i64)
                     .wrapping_sub(pc as i64)
                     .wrapping_add(reloc.addend);
-                if !(0..=1020).contains(&rel) || (rel & 3) != 0 {
+                if !(0..=1020).contains(&rel) {
                     return Err(AsmError::BranchOutOfRange {
                         label: reloc.label.to_string(),
                         disp: rel,
@@ -1193,7 +1196,7 @@ impl Linker {
                         span,
                     });
                 }
-                let imm8 = (rel >> 2) as u16;
+                let imm8 = scaled_displacement(rel, 4, &reloc.label, span)? as u16;
                 let existing = read_le16(bytes, reloc.offset, &reloc.label, span)?;
                 let hw = (existing & 0xFF00) | imm8;
                 bytes[reloc.offset..reloc.offset + 2].copy_from_slice(&hw.to_le_bytes());
@@ -1505,6 +1508,7 @@ impl Linker {
         name: &str,
         from_fragment: usize,
         offsets: &[u64],
+        span: Span,
     ) -> Result<u64, AsmError> {
         // Constants
         if let Some(&value) = self.constants.get(name) {
@@ -1519,14 +1523,15 @@ impl Linker {
         // Numeric labels (e.g. "1f", "1b")
         if name.len() >= 2 {
             let last = name.as_bytes()[name.len() - 1];
-            let num_part = &name[..name.len() - 1];
             if last == b'f' || last == b'b' {
+                let num_part = &name[..name.len() - 1];
                 if let Ok(n) = num_part.parse::<u32>() {
                     return self.resolve_numeric_with_offsets(
                         n,
                         from_fragment,
                         last == b'f',
                         offsets,
+                        span,
                     );
                 }
             }
@@ -1538,7 +1543,7 @@ impl Linker {
 
         Err(AsmError::UndefinedLabel {
             label: String::from(name),
-            span: Span::new(0, 0, 0, 0),
+            span,
         })
     }
 
@@ -1548,6 +1553,7 @@ impl Linker {
         from_fragment: usize,
         forward: bool,
         offsets: &[u64],
+        span: Span,
     ) -> Result<u64, AsmError> {
         if let Some(defs) = self.numeric.defs.get(&num) {
             if forward {
@@ -1566,7 +1572,7 @@ impl Linker {
         }
         Err(AsmError::UndefinedLabel {
             label: alloc::format!("{}{}", num, if forward { 'f' } else { 'b' }),
-            span: Span::new(0, 0, 0, 0),
+            span,
         })
     }
 }

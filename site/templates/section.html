@@ -1,9 +1,9 @@
 {% extends "base.html" %}
-{% import "docs-base.html" as docs %}
 
 {% block content %}
 <div class="wrap docs-layout">
-  {{ docs::sidebar(current=section.permalink) }}
+  {% set current = section.permalink %}
+  {% include "docs-base.html" %}
   <article class="prose">
     <h1>{{ section.title }}</h1>
     {%- if section.description %}<p class="lede">{{ section.description }}</p>{% endif %}
@@ -20,6 +20,7 @@
     </div>
     {%- endif %}
   </article>
-  {{ docs::toc(headings=section.toc) }}
+  {% set headings = section.toc %}
+  {% include "toc.html" %}
 </div>
 {% endblock content %}

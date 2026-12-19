@@ -32,7 +32,7 @@ weight = 2
 | Feature | Default | Description |
 |:--------|:--------|:------------|
 | `std` | Yes | Enable standard library support (`std::error::Error`) |
-| `serde` | No | Enable `Serialize`/`Deserialize` derives for all public types |
+| `serde` | No | Enable `Serialize`/`Deserialize` derives for supported data types |
 
 ### Usage Examples
 
@@ -85,8 +85,8 @@ about whether optimization was enabled.
 | Pattern | Replacement | Savings | Level |
 |:--------|:------------|:--------|:------|
 | `mov reg64, small_imm` | `mov reg32, imm32` | 7 → 5 bytes | `Size` |
-| `and reg64, u32_imm` | `and reg32, u32_imm` | 1 byte (REX removed) | `Size` |
-| `and reg, reg` | `test reg, reg` | Same size, avoids the register write | `Size` |
+| `and reg64, mask` | `and reg32, mask` | Up to 1 byte for masks in 0..=0x7fff_ffff | `Size` |
+| `and reg, reg` | `test reg, reg` | Same size, except 32-bit writes in long mode stay unchanged | `Size` |
 | `mov reg64, 0` | `xor reg32, reg32` | 5–7 → 2 bytes | `Aggressive` |
 
 The zero idiom is gated behind `Aggressive` because `xor` writes FLAGS while
@@ -192,11 +192,7 @@ println!("{}", result.listing());
 
 ## Resource Limits
 
-`asm-kit` is built to assemble text it did not write — exploit compilers, JIT
-front-ends and shellcode generators routinely feed it attacker-influenced
-input. Every unbounded operation in the pipeline is therefore metered, and
-exceeding a limit returns `AsmError::ResourceLimitExceeded` rather than
-exhausting memory or aborting the process.
+Set limits before submitting source. Exceeding a configured budget returns `AsmError::ResourceLimitExceeded`. Measure peak memory separately on your target.
 
 ```rust
 use asm_kit::{Assembler, Arch, ResourceLimits};
@@ -237,8 +233,7 @@ output buffer is reserved.
 **`max_recursion_depth` is deliberately shallow.** Each level of macro or
 `.rept` nesting costs a native stack frame. A limit deep enough to overflow the
 stack would abort the process — which an embedding host cannot catch — so the
-default is set well inside what a small embedded stack can absorb. Raise it
-only if you know your stack can take it.
+default is 32. Choose a lower limit on small stacks and test on the target.
 
 **`max_iterations` does not bound expansion size.** A single `.rept 50000`
 wrapped around an 8 KiB body costs 50,000 iterations — comfortably under the
@@ -247,6 +242,10 @@ exponentially with depth for the same reason. `max_expanded_bytes` meters the
 bytes the preprocessor produces, which is the quantity that actually matters.
 
 ## Directives Reference
+
+String directives require valid escapes and UTF-8. Use `.byte` for raw values.
+
+Conditional blocks expand the first matching arm. Supply an expression for `.if` and `.elseif`, or a symbol for `.ifdef` and `.ifndef`. An optional `.else` must be last. Close the block with `.endif`. For example, an `.elseif` after `.else` produces a syntax error on the `.elseif` line.
 
 | Directive | Description |
 |:----------|:------------|

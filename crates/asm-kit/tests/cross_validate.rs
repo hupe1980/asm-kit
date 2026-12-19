@@ -2851,13 +2851,13 @@ fn xv_opt_rex_elim_and_disabled() {
 }
 
 #[test]
-fn xv_opt_test_conversion() {
-    // and eax, eax → test eax, eax
+fn xv_opt_preserves_32bit_write_in_long_mode() {
+    // A write to EAX also clears the upper half of RAX.
     let (mnemonic, formatted) = asm_and_decode_opt("and eax, eax", asm_kit::OptLevel::Size);
     assert_eq!(
         mnemonic,
-        IcedMnemonic::Test,
-        "and→test conversion: {formatted}"
+        IcedMnemonic::And,
+        "lost destination write: {formatted}"
     );
 }
 

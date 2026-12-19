@@ -1,77 +1,20 @@
 # asm-kit-macros
 
-Compile-time assembly proc-macros for [`asm-kit`](https://crates.io/crates/asm-kit).
-
-## Features
-
-- **`asm_bytes!`** — Assemble at compile time → `&'static [u8]`
-- **`asm_array!`** — Assemble at compile time → `[u8; N]`
-- **Zero runtime overhead** — all assembly happens during compilation
-- **All architectures** — x86, x86-64, ARM, Thumb, AArch64, RISC-V
-- **Full assembler features** — labels, directives, multi-line source
-- **Optional base address** — `asm_bytes!(arch, 0x400000, "source")`
-
-## Usage
+Assemble a string literal into a byte slice or fixed-size array during Rust compilation.
 
 ```sh
-cargo add asm-kit asm-kit-macros
+cargo add asm-kit-macros
 ```
-
-## Examples
-
-### Basic Usage
 
 ```rust
-use asm_kit_macros::asm_bytes;
+use asm_kit_macros::{asm_array, asm_bytes};
 
-// x86-64 shellcode assembled at compile time
-const SHELLCODE: &[u8] = asm_bytes!(x86_64, "
-    xor eax, eax
-    inc eax
-    ret
-");
-
-// Fixed-size array variant
-use asm_kit_macros::asm_array;
-const NOP: [u8; 1] = asm_array!(x86_64, "nop");
+const BYTES: &[u8] = asm_bytes!(x86_64, "nop");
+const ARRAY: [u8; 1] = asm_array!(x86_64, "nop");
+assert_eq!(BYTES, &ARRAY);
 ```
 
-### Multi-Architecture
-
-```rust
-use asm_kit_macros::asm_bytes;
-
-const X86_CODE: &[u8]    = asm_bytes!(x86, "nop; ret");
-const X64_CODE: &[u8]    = asm_bytes!(x86_64, "nop; ret");
-const ARM_CODE: &[u8]    = asm_bytes!(arm, "bx lr");
-const THUMB_CODE: &[u8]  = asm_bytes!(thumb, "nop");
-const A64_CODE: &[u8]    = asm_bytes!(aarch64, "nop\nret");
-const RV32_CODE: &[u8]   = asm_bytes!(rv32, "nop");
-const RV64_CODE: &[u8]   = asm_bytes!(rv64, "nop\nret");
-```
-
-### With Base Address
-
-```rust
-use asm_kit_macros::asm_bytes;
-
-const CODE: &[u8] = asm_bytes!(x86_64, 0x400000, "
-    start:
-        nop
-        jmp start
-");
-```
-
-### Labels and Directives
-
-```rust
-use asm_kit_macros::asm_bytes;
-
-const DATA: &[u8] = asm_bytes!(x86_64, "
-    .byte 0xCC
-    .byte 0x90
-");
-```
+For input read at runtime, use [asm-kit](https://docs.rs/asm-kit).
 
 ## Supported Architectures
 
@@ -87,13 +30,14 @@ const DATA: &[u8] = asm_bytes!(x86_64, "
 
 ## Error Handling
 
-Assembly errors become compile-time errors with full diagnostics:
+Assembly errors become compile-time errors at the macro call.
 
 ```rust,compile_fail
-// This produces a compile-time error:
+use asm_kit_macros::asm_bytes;
+
 const BAD: &[u8] = asm_bytes!(x86_64, "invalid_mnemonic");
 ```
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
+MIT or Apache-2.0, at your option.

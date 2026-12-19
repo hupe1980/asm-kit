@@ -1,24 +1,11 @@
-//! Compile-time assembly proc-macros for [`asm-kit`](https://crates.io/crates/asm-kit).
+//! Assemble a string literal into a byte slice with [`asm_bytes!`] or
+//! a fixed-size array with [`asm_array!`] at compile time.
 //!
-//! Provides the [`asm_bytes!`] macro that assembles source text at compile time,
-//! producing a `&'static [u8]` constant with zero runtime overhead.
-//!
-//! # Usage
-//!
-//! ```rust,ignore
+//! ```rust
 //! use asm_kit_macros::asm_bytes;
 //!
-//! // x86-64 shellcode assembled at compile time
-//! const SHELLCODE: &[u8] = asm_bytes!(x86_64, "mov rax, 1\nret");
-//!
-//! // AArch64
-//! const A64_CODE: &[u8] = asm_bytes!(aarch64, "add x0, x1, x2\nret");
-//!
-//! // ARM32
-//! const ARM_CODE: &[u8] = asm_bytes!(arm, "add r0, r1, r2\nbx lr");
-//!
-//! // RISC-V 64-bit
-//! const RV_CODE: &[u8] = asm_bytes!(rv64, "add a0, a1, a2\nret");
+//! const NOP: &[u8] = asm_bytes!(x86_64, "nop");
+//! assert_eq!(NOP, &[0x90]);
 //! ```
 
 use proc_macro::TokenStream;
@@ -27,15 +14,16 @@ use proc_macro::TokenStream;
 ///
 /// # Syntax
 ///
-/// ```rust,ignore
-/// asm_bytes!(ARCH, "assembly source")
+/// ```rust
+/// use asm_kit_macros::asm_bytes;
+/// assert_eq!(asm_bytes!(x86_64, "nop"), &[0x90]);
 /// ```
 ///
 /// where `ARCH` is one of: `x86`, `x86_64`, `arm`, `thumb`, `aarch64`, `rv32`, `rv64`.
 ///
 /// # Examples
 ///
-/// ```rust,ignore
+/// ```rust
 /// use asm_kit_macros::asm_bytes;
 ///
 /// // Single instruction
@@ -73,13 +61,14 @@ pub fn asm_bytes(input: TokenStream) -> TokenStream {
 ///
 /// # Syntax
 ///
-/// ```rust,ignore
-/// asm_array!(ARCH, "assembly source")
+/// ```rust
+/// use asm_kit_macros::asm_array;
+/// assert_eq!(asm_array!(x86_64, "nop"), [0x90]);
 /// ```
 ///
 /// # Examples
 ///
-/// ```rust,ignore
+/// ```rust
 /// use asm_kit_macros::asm_array;
 ///
 /// const NOP: [u8; 1] = asm_array!(x86_64, "nop");
@@ -168,13 +157,22 @@ fn asm_array_impl(input: TokenStream) -> Result<TokenStream, syn_free::Error> {
 }
 
 fn do_assemble(mi: &MacroInput) -> Result<Vec<u8>, syn_free::Error> {
-    let result = if mi.base_addr != 0 {
-        asm_kit::assemble_at(&mi.source, mi.arch, mi.base_addr)
-    } else {
-        asm_kit::assemble(&mi.source, mi.arch)
-    };
-
-    result.map_err(|e| syn_free::Error::with_span(mi.source_span, &format!("assembly error: {e}")))
+    let mut session = asm_kit::DiagnosticSession::new(mi.arch, 65_536);
+    session.base_address(mi.base_addr);
+    session
+        .assemble(0, &mi.source)
+        .map(asm_kit::AssemblyResult::into_bytes)
+        .map_err(|errors| {
+            let mut message = String::from("assembly error");
+            for diagnostic in errors {
+                use std::fmt::Write;
+                let _ = write!(message, "\n{}", diagnostic.error);
+                if let Some(definition) = diagnostic.related {
+                    let _ = write!(message, " (related definition at {})", definition.span);
+                }
+            }
+            syn_free::Error::with_span(mi.source_span, &message)
+        })
 }
 
 fn parse_arch(tt: &proc_macro::TokenTree) -> Result<asm_kit::Arch, syn_free::Error> {

@@ -1,0 +1,23 @@
+X86Relative|X86_64|32|call target|=|e81b000000
+Absolute|X86_64|32|.quad target|=|2000000000000000
+ArmBranch24|Arm|32|b target|=|060000ea
+ArmLdrLit|Arm|32|ldr r0, target|=|18009fe5
+ArmAdr|Arm|32|adr r0, target|=|18008fe2
+ThumbBranch8|Thumb|32|beq target|=|0ed0
+ThumbBranch11|Thumb|32|b target|=|0ee0
+ThumbBl|Thumb|32|bl target|=|00f00ef8
+ThumbBranchW|Thumb|4096|b target|b.w target|00f0febf
+ThumbCondBranchW|Thumb|512|beq target|beq.w target|00f0fe80
+ThumbLdrLit8|Thumb|32|ldr r0, target|=|0748
+Aarch64Jump26|Aarch64|32|b target|=|08000014
+Aarch64Branch19|Aarch64|32|b.eq target|=|00010054
+Aarch64Branch14|Aarch64|32|tbz x0, 1, target|tbz w0, 1, target|00010836
+Aarch64LdrLit19|Aarch64|32|ldr x0, target|=|00010058
+Aarch64Adr21|Aarch64|32|adr x0, target|=|00010010
+Aarch64Adrp|Aarch64|8192|adrp x0, target|=|000000d0
+Aarch64AdrpAddPair|Aarch64|1048608|adr x0, target|adrp x0, target;add x0, x0, :lo12:target|0008009000800091
+RvJal20|Rv64|32|jal x1, target|=|ef000002
+RvBranch12|Rv64|32|beq x1, x2, target|=|63802002
+RvAuipc20|Rv64|32|call target|=|97000000e7800002
+RvCBranch8|Rv64|32|c.beqz x8, target|=|05c0
+RvCJump11|Rv64|32|c.j target|=|05a0

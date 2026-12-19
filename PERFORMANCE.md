@@ -1,138 +1,57 @@
-# Performance
+# Measuring asm-kit
 
-Benchmark results for `asm-kit`, measured with [Criterion.rs](https://github.com/bheisler/criterion.rs).
+Use the measurements to choose an API for a specific workload. The one-shot function uses a builder internally. Splitting a submission adds work at the preprocessing, lexing and parsing boundaries. A comparison that changes both the interface and the number of submissions cannot isolate either cost.
 
-**Hardware**: Apple Silicon (M-series), macOS, Rust 1.97.1.
-**Run**: `cargo bench --bench throughput`
+## Reproduce the comparison
 
-> Figures are the Criterion median. They move with the toolchain — the same
-> suite on Rust 1.92 was roughly 2× slower on the realistic workloads — so the
-> compiler version above is part of the measurement, not incidental.
->
-> The **Δ** column compares against the pre-optimization tree, measured
-> back-to-back on the same machine via a `git worktree` rather than against
-> stored results, so the two builds see the same thermal and load conditions.
+```sh
+cargo test --locked -p asm-kit --test benchmark_controls
+cargo bench --locked -p asm-kit --bench throughput -- api_comparison
+python3 scripts/benchmark-controls.py target/repeatability
+python3 scripts/benchmark-controls.py --replay target/repeatability
+scripts/measure-memory.sh
+```
 
-## Single Instruction Latency
+Choose a new output directory for each repeatability run. The script runs the same release binary six times. It keeps the environment, binary hash, raw Criterion reports and three pairs of middle estimates in nanoseconds. Movement above 5% in either direction warrants investigation. This threshold is a review convention. A repeatability test cannot establish a speedup.
 
-| Benchmark | Time | Notes |
+| Compare | Fixed | Changed |
 |---|---|---|
-| `x86_64_nop` | ~257 ns | Simplest instruction |
-| `x86_64_mov_reg_imm` | ~331 ns | REX + ModR/M + imm |
-| `x86_64_add_reg_reg` | ~328 ns | REX + ModR/M |
-| `x86_64_mov_mem` | ~700 ns | SIB + displacement |
-| `x86_64_vaddps_avx` | ~428 ns | VEX 3-operand |
-| `x86_64_vaddps_avx512` | ~430 ns | EVEX 3-operand |
-| `aarch64_add` | ~370 ns | Fixed-width encoding |
-| `aarch64_ldr` | ~417 ns | Load/store with offset |
-| `arm_add` | ~363 ns | ARM A32 |
-| `riscv64_add` | ~362 ns | R-type |
-| `riscv64_lw` | ~374 ns | I-type load |
+| oneshot and builder_single | One submission, same text and origin | API |
+| builder_single and builder_split | Identical combined input and origin | One call or four including caller-side splitting |
+| builder_single and builder_origin | One call and identical output | Origin zero or 4096 |
+| builder_single and mapped | One call, origin zero and identical output | Diagnostic session with a 32-line mapping budget |
 
-**Target**: < 1 µs for simple instructions — **achieved** for all cases.
+Replay reads `1A.log` through `3B.log` without building, timing or changing files. Each row gives the pair, workload, A and B estimates in nanoseconds, relative change and verdict. Expect 15 comparisons for full runs, nine for focused split runs or 12 for historical four-case reports. Inconsistent workloads, duplicate records and malformed intervals stop analysis. A flagged pair makes the result inconclusive.
 
-## Throughput (Multi-Instruction)
+Keep `environment.json` with the reports. Replay validates its submission counts and required workloads when present. Without metadata, replay can check agreement across files but cannot distinguish a historical run from six reports missing the same workload.
 
-| Benchmark | Time | Δ | Throughput |
-|---|---|---|---|
-| `x86_64_100_insn` | ~18.7 µs | −11% | ~64 MiB/s |
-| `x86_64_1000_insn` | ~182 µs | −10% | ~67 MiB/s |
-| `x86_64_5000_insn` | ~921 µs | −10% | ~66 MiB/s |
-| `aarch64_1000_insn` | ~193 µs | −4% | ~65 MiB/s |
-| `riscv_1000_insn` | ~166 µs | −11% | ~87 MiB/s |
+For release review, install the `thumbv7em-none-eabihf` target and run `scripts/check-recipes.sh --packaged`. Cargo packages and verifies both crates in a temporary directory. Fresh desktop and embedded consumers then use the unpacked sources. The desktop manifest patches the macro dependency to the packaged runtime. Expect identical macro and runtime output, an error on assembly line four for the negative example and a Thumb build without the standard library.
 
-Throughput is consistent at ~50–64 MiB/s across instruction counts and architectures, demonstrating linear scaling.
+All five full-suite cases consume the same 15 bytes of source and return an owned four-byte vector. The harness checks every result before timing. A negative test confirms that mismatched output fails the check. Input throughput elsewhere in the suite measures source bytes per second. It says nothing about output size or instruction count on a different input.
 
-## Label Resolution
+## Isolate split submissions
 
-| Benchmark | Time | Δ |
-|---|---|---|
-| `50_labels` | ~34 µs | ~0% |
-| `200_labels` | ~79 µs | −3% |
-| `500_labels` | ~168 µs | −10% |
+```sh
+python3 scripts/benchmark-controls.py --split target/split
+python3 scripts/benchmark-controls.py --replay target/split
+```
 
-Near-linear scaling — no quadratic blowup in label resolution.
+Compare `builder_single` with `builder_presplit` to investigate repeated calls using four prepared slices. Compare `builder_presplit` with `builder_split` to include finding line boundaries during timing. Both preserve the same separators. The harness verifies that the prepared slices match the split iterator and that each path produces the same four bytes. Iteration and compiler effects are part of these measurements. The paired percentages measure repeatability within each case.
 
-## Branch Relaxation
+For a short newline-terminated submission the lexer reserves a slot for the final separator alongside the end token. The initial estimate stays capped at 65,536 tokens. This cap applies to preallocation only.
 
-| Benchmark | Time | Δ | Notes |
-|---|---|---|---|
-| `short_branch_10_nop` | ~2.5 µs | −17% | No relaxation needed |
-| `edge_branch_120_nop` | ~14 µs | −18% | Near boundary |
-| `long_branch_200_nop` | ~24 µs | −13% | Relaxation triggered |
+## Listing output
 
-Relaxation adds minimal overhead — proportional to code size, not branch count.
+Run `cargo bench --locked -p asm-kit --bench throughput -- listing` to compare a fresh string with a cleared, reusable string. Both render the same 256 labeled instructions with source annotations. The harness checks all 512 lines and output equality before timing. Assembly is excluded. Throughput counts rendered text bytes. Use a buffered writer when the destination is expensive to update.
 
-## Preprocessor
+## Comparing revisions
 
-| Benchmark | Time | Δ |
-|---|---|---|
-| `rept_100_nop` | ~15 µs | −10% |
-| `macro_push_pair_7x` | ~6.0 µs | −10% |
-| `conditional_assembly` | ~1.6 µs | −23% |
+Use the same compiler, target, flags, feature set, power settings and fixture versions. Record hardware, background load and the exact revisions. Alternate baseline and candidate order over at least three pairs. Report the intervals, retain outliers and mark unstable controls or conflicting directions inconclusive. Use quick mode only to check that the harness works.
 
-Source with no preprocessor directives skips expansion entirely. That check
-runs over every line of every `emit()`, so it leads with a single byte
-comparison — every directive it looks for begins with `.`, and almost no line
-of real assembly does — before falling back to full prefix matching. On
-directive-free input the scan costs **~330 ns per 1000 instructions**, down
-from ~13.9 µs.
-
-## API Comparison
-
-| Benchmark | Time | Δ |
-|---|---|---|
-| `oneshot_4_insn` | ~843 ns | −23% |
-| `builder_4_insn` | ~901 ns | −33% |
-| `builder_4_insn_at_base` | ~900 ns | −17% |
-
-The `assemble()` one-shot API is slightly faster than the builder for small sequences due to reduced overhead.
-
-## Realistic Workloads
-
-| Benchmark | Time | Δ |
-|---|---|---|
-| `syscall_stub` (5 insn) | ~1.09 µs | −16% |
-| `function_prolog_epilog` (9 insn) | ~1.98 µs | −15% |
-| `avx512_vector_body` (6 insn) | ~1.81 µs | −7% |
-| `aarch64_function` (7 insn) | ~1.59 µs | −14% |
-| `riscv_function` (10 insn) | ~1.92 µs | −13% |
-
-Short sequences gain the most: the preprocessor scan was a fixed per-`emit()`
-cost, so removing it helps most where there is least other work.
+The previous timing table used a different toolchain and a comparison with unequal result handling. The replacement controls showed large variation even with an unchanged executable. No ranking or speedup is claimed.
 
 ## Memory
 
-Peak memory is proportional to the **output**, not the source. Statements are
-consumed as they are parsed rather than collected into a `Vec` first:
-`Instruction` stores its operand list inline (272 bytes, so that encoding needs
-no heap allocation), which would otherwise cost ~272 MB at the default
-1,000,000-statement limit for a program whose output is capped at 16 MiB.
+The shell script starts a fresh process for each sample. It reports peak resident bytes using macOS time or GNU time on Linux. An empty-process control captures startup cost. The six other samples keep output at one byte while varying comment or blank-line count. Unsupported platforms report unavailable counters. RSS includes runtime and allocator overhead. It is not a live heap measurement.
 
-This is a memory property, not a speed one — measured end-to-end, streaming is
-within noise of buffering, because the allocator handles the `Vec` growth well.
-It matters for embedding the assembler somewhere with a bounded heap.
-
-| Type | Size | Note |
-|---|---:|---|
-| `Instruction` | 272 B | `OperandList` inline (208 B) + mnemonic + span |
-| `OperandList` | 208 B | 6 × `Operand`; five- and six-operand forms are real (AVX-512, SVE) |
-| `Operand` | 32 B | Width set by `Immediate(i128)`, which keeps `u64` and `i64` ranges distinguishable for diagnostics |
-| `InstrBytes` | 33 B | Inline instruction buffer — no heap on the encoding path |
-
-## Running Benchmarks
-
-```bash
-# Full benchmark suite
-cargo bench --bench throughput
-
-# Quick validation run
-cargo bench --bench throughput -- --quick
-
-# Specific group
-cargo bench --bench throughput -- single_instruction
-```
-
-## Tracking Regressions
-
-Criterion automatically compares against previous runs and reports statistically significant changes. Results are stored in `target/criterion/`.
+The parser processes statements incrementally, but the lexer collects tokens for a submission. Expanded source, symbols, fragments, optional annotations and source maps also consume space. Set input, expansion and output limits independently. The final image size alone cannot predict peak memory.

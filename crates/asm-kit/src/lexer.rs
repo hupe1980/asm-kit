@@ -123,6 +123,12 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, AsmError> {
     tokenize_with_syntax(source, Syntax::Intel)
 }
 
+// Allow for EOF and a final separator in addition to the density
+// estimate. This avoids growing the vector for short single-line calls.
+fn initial_token_capacity(source: &str) -> usize {
+    (source.len() / 3 + 1 + usize::from(source.ends_with('\n'))).min(64 * 1024)
+}
+
 /// Tokenize assembly source text into a vector of tokens.
 ///
 /// The lexer recognizes:
@@ -152,11 +158,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, AsmError> {
 /// character or a malformed token (e.g. an unterminated string literal).
 pub fn tokenize_with_syntax(source: &str, syntax: Syntax) -> Result<Vec<Token<'_>>, AsmError> {
     let ual = syntax == Syntax::Ual;
-    // Heuristic: ~3 bytes of source per token for dense assembly. Capped so a
-    // large source does not reserve hundreds of megabytes of `Token` up front
-    // on the strength of a guess; `Vec` growth handles the rest.
-    const MAX_PREALLOC_TOKENS: usize = 64 * 1024;
-    let mut tokens = Vec::with_capacity(core::cmp::min(source.len() / 3 + 1, MAX_PREALLOC_TOKENS));
+    let mut tokens = Vec::with_capacity(initial_token_capacity(source));
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut pos = 0;
@@ -389,29 +391,31 @@ pub fn tokenize_with_syntax(source: &str, syntax: Syntax) -> Result<Vec<Token<'_
                         b'"' => content.push(b'"'),
                         b'0' => content.push(0),
                         b'x' => {
-                            // \xHH
-                            if pos + 2 < len {
-                                let hi = hex_digit(bytes[pos + 1]);
-                                let lo = hex_digit(bytes[pos + 2]);
-                                if let (Some(h), Some(l)) = (hi, lo) {
-                                    content.push(h * 16 + l);
-                                    pos += 2;
-                                    col += 2;
-                                } else {
-                                    return Err(AsmError::Syntax {
-                                        msg: String::from("invalid \\xHH escape sequence"),
-                                        span: Span::new(line, col, pos, 3),
-                                    });
-                                }
-                            }
+                            let pair = bytes.get(pos + 1..pos + 3).and_then(|digits| {
+                                Some(hex_digit(digits[0])? * 16 + hex_digit(digits[1])?)
+                            });
+                            let Some(byte) = pair else {
+                                return Err(AsmError::Syntax {
+                                    msg: String::from("invalid \\xHH escape sequence"),
+                                    span: Span::new(line, col - 1, pos - 1, 2),
+                                });
+                            };
+                            content.push(byte);
+                            pos += 2;
+                            col += 2;
                         }
                         _ => {
                             return Err(AsmError::Syntax {
                                 msg: alloc::format!(
                                     "unknown escape sequence '\\{}'",
-                                    bytes[pos] as char
+                                    source[pos..].chars().next().unwrap()
                                 ),
-                                span: Span::new(line, col, pos - 1, 2),
+                                span: Span::new(
+                                    line,
+                                    col - 1,
+                                    pos - 1,
+                                    1 + source[pos..].chars().next().unwrap().len_utf8(),
+                                ),
                             });
                         }
                     }
@@ -434,7 +438,11 @@ pub fn tokenize_with_syntax(source: &str, syntax: Syntax) -> Result<Vec<Token<'_
             }
             pos += 1; // skip closing quote
             col += 1;
-            let text_str = Cow::Owned(String::from_utf8(content).unwrap_or_default());
+            let text_str =
+                Cow::Owned(String::from_utf8(content).map_err(|_| AsmError::Syntax {
+                    msg: String::from("string is not valid UTF-8, use .byte for raw bytes"),
+                    span: Span::new(line, start_col, start, pos - start),
+                })?);
             tokens.push(Token {
                 kind: TokenKind::StringLit,
                 text: text_str,
@@ -455,6 +463,17 @@ pub fn tokenize_with_syntax(source: &str, syntax: Syntax) -> Result<Vec<Token<'_
                     span: Span::new(line, start_col, start, 1),
                 });
             }
+            if !bytes[pos].is_ascii() {
+                return Err(AsmError::Syntax {
+                    msg: String::from("character literal must fit in one ASCII byte"),
+                    span: Span::new(
+                        line,
+                        col,
+                        pos,
+                        source[pos..].chars().next().unwrap().len_utf8(),
+                    ),
+                });
+            }
             let ch_val = if bytes[pos] == b'\\' && pos + 1 < len {
                 pos += 1;
                 col += 1;
@@ -467,7 +486,12 @@ pub fn tokenize_with_syntax(source: &str, syntax: Syntax) -> Result<Vec<Token<'_
                     _ => {
                         return Err(AsmError::Syntax {
                             msg: "unknown escape in character literal".into(),
-                            span: Span::new(line, col, pos - 1, 2),
+                            span: Span::new(
+                                line,
+                                col - 1,
+                                pos - 1,
+                                1 + source[pos..].chars().next().unwrap().len_utf8(),
+                            ),
                         });
                     }
                 }
@@ -847,10 +871,14 @@ pub fn tokenize_with_syntax(source: &str, syntax: Syntax) -> Result<Vec<Token<'_
             continue;
         }
 
-        // Unknown character
+        // A byte cannot identify a non-ASCII scalar or its full source range.
+        let unexpected = source
+            .get(pos..)
+            .and_then(|s| s.chars().next())
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
         return Err(AsmError::Syntax {
-            msg: alloc::format!("unexpected character '{}'", ch as char),
-            span: Span::new(line, col, pos, 1),
+            msg: alloc::format!("unexpected character '{unexpected}'"),
+            span: Span::new(line, col, pos, unexpected.len_utf8()),
         });
     }
 
@@ -985,6 +1013,14 @@ mod tests {
             .into_iter()
             .map(|t| t.text.into_owned())
             .collect()
+    }
+
+    #[test]
+    fn short_line_reservation() {
+        for input in ["nop", "nop\n", "nop\r\n"] {
+            assert!(initial_token_capacity(input) >= tokenize(input).unwrap().len());
+        }
+        assert_eq!(initial_token_capacity(&"a".repeat(300_000)), 64 * 1024);
     }
 
     #[test]
